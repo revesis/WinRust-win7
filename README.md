@@ -33,6 +33,37 @@
 > [!WARNING]
 > **Read this first.** WinRust turns off Windows Search, hides the taskbar and can turn off Explorer as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is created before install, but try it on a spare machine or a VM first.
 
+## Windows 7
+
+This repository is the Windows 7 port of [Lemxy/WinRust](https://github.com/Lemxy/WinRust) 0.8.1. It is built with a self-hosted `x86_64-win7-windows-gnu` toolchain ([rust-win7-toolchain](https://github.com/revesis/rust-win7-toolchain)); MSVC is not involved and no extra runtime is installed at run time.
+
+**Requirements:** Windows 7 SP1 x64 (x64 only). GDI+ is taken from the Windows assembly store; the exes link the system `msvcrt.dll`.
+
+**What runs:** installer, topbar (the bar), reshell hotkeys, rust-explorer, rust-search (`rs.exe` + launcher), task manager, rust-settings, photoview, wiztree/disk map, `rs-du`, `debloat`, `purge`. Download from [this repository's releases](https://github.com/revesis/WinRust-win7/releases/latest).
+
+**Differences from the Windows 10/11 build**
+
+- Windows 7 has no WinRT, so these are shown as unavailable: Bluetooth switch and airplane mode, mobile hotspot, the notification list under the clock, the now-playing box.
+- Wi-Fi on/off goes through the WLAN API (`WlanSetInterface`) instead of `Windows.Devices.Radios`.
+- Night light only uses WinRust's own colour filter (Windows 7 has no night-light setting).
+- GPU temperature is not shown (Windows 8+ D3DKMT counters).
+- Re-pointing stale Store (MSIX) pins is disabled — Windows 7 has no MSIX packages.
+- Icons use Segoe MDL2 Assets / Segoe Fluent Icons, which Windows 7 does not have; some icons (for example the Settings sidebar) render as coloured tiles or odd glyphs. Functions are unaffected.
+
+**Install:** run `plugin-launcher.exe` as administrator. Express keeps Explorer as the shell; ticking `rust-explorer` replaces the shell, which is the riskiest option on Windows 7 — take a VM snapshot first.
+
+**Build**
+
+```bash
+export PATH=/c/rust-win7/bin:$PATH   # rustc 1.102, host x86_64-win7-windows-gnu
+cargo build --release --workspace --exclude plugin-launcher
+(cd plugins/rust-search && cargo build --release)
+# copy the exes listed in payload.txt into payload\, then:
+cargo build --release -p plugin-launcher
+```
+
+Every import of every produced exe was checked against the Windows 7 SP1 x64 system DLLs; each component above was run on a real Windows 7 machine.
+
 ## Why WinRust
 
 <table>
@@ -60,7 +91,7 @@
 
 ## Install
 
-1. Download `WinRust.exe` from the [latest release](https://github.com/Lemxy/WinRust/releases/latest) (Windows 10/11, x64).
+1. Download `plugin-launcher.exe` from [this repository's releases](https://github.com/revesis/WinRust-win7/releases/latest) (Windows 7 SP1 x64). The Windows 10/11 build lives upstream at [Lemxy/WinRust](https://github.com/Lemxy/WinRust/releases/latest).
 2. Run it as administrator.
 3. Pick **Express (recommended)** and press **Install**: search, Task Manager, the bar, Settings, disk analysis and the photo viewer, nothing removed and Explorer left in place. Or pick **Custom (advanced)** to tick the components yourself, including `rust-explorer` (replaces the Windows Explorer shell; also the **Replace Explorer** switch behind the gear on the topbar row) and the extras. They are installed in the right order; one that fails or is skipped does not stop the others, and the last page lists each component with its result.
 

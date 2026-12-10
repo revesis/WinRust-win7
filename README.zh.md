@@ -33,9 +33,40 @@
 > [!WARNING]
 > **请先读这里。** WinRust 会关闭 Windows 搜索、隐藏任务栏，还可以把资源管理器当作外壳关掉。exe 没有代码签名，SmartScreen 会报警。安装前会创建还原点，但仍建议先在一台备用机器或虚拟机里试。
 
+## Windows 7 移植版
+
+本仓库是 [Lemxy/WinRust](https://github.com/Lemxy/WinRust) 0.8.1 的 Windows 7 移植版，使用自建的 `x86_64-win7-windows-gnu` 工具链（[rust-win7-toolchain](https://github.com/revesis/rust-win7-toolchain)）编译；不使用 MSVC，运行时不需要额外安装任何运行库。
+
+**系统要求：** Windows 7 SP1 x64（仅 64 位）。GDI+ 由系统程序集提供，exe 链接系统自带的 `msvcrt.dll`。
+
+**可用的组件：** 安装器、topbar（任务栏）、reshell 热键、rust-explorer、rust-search（`rs.exe` 与启动器）、任务管理器、rust-settings、photoview、wiztree 磁盘图、`rs-du`、`debloat`、`purge`。下载见[本仓库的 Releases](https://github.com/revesis/WinRust-win7/releases/latest)。
+
+**与 Windows 10/11 版的差异**
+
+- Windows 7 没有 WinRT，以下功能显示为不可用：蓝牙开关与飞行模式、移动热点、时钟下方的通知列表、正在播放信息。
+- Wi-Fi 开关改用 WLAN API（`WlanSetInterface`），不再走 `Windows.Devices.Radios`。
+- 夜间模式只保留 WinRust 自带的颜色滤镜（Windows 7 没有系统的夜灯设置）。
+- 不显示 GPU 温度（依赖 Windows 8+ 的 D3DKMT 计数器）。
+- 不修复失效的商店（MSIX）固定项——Windows 7 没有 MSIX 应用。
+- 图标使用 Segoe MDL2 Assets / Segoe Fluent Icons，Windows 7 没有这两款字体，部分图标（例如设置窗口侧边栏）会显示成色块或残缺字符，功能不受影响。
+
+**安装：** 以管理员身份运行 `plugin-launcher.exe`。Express 方式保留 Explorer 外壳；勾选 `rust-explorer` 才会替换外壳，这是 Windows 7 上风险最高的选项，建议先做虚拟机快照。
+
+**构建**
+
+```bash
+export PATH=/c/rust-win7/bin:$PATH   # rustc 1.102，宿主 x86_64-win7-windows-gnu
+cargo build --release --workspace --exclude plugin-launcher
+(cd plugins/rust-search && cargo build --release)
+# 按 payload.txt 把 exe 拷进 payload\，然后：
+cargo build --release -p plugin-launcher
+```
+
+所有产物的导入表都对照 Windows 7 SP1 x64 的系统 DLL 检查过；上面每个组件都在真实的 Windows 7 上运行验证过。
+
 ## 安装
 
-1. 从[最新版本](https://github.com/Lemxy/WinRust/releases/latest)下载 `WinRust.exe`（Windows 10/11，x64）。
+1. 从[本仓库的 Releases](https://github.com/revesis/WinRust-win7/releases/latest) 下载 `plugin-launcher.exe`（Windows 7 SP1 x64）。Windows 10/11 版本在上游 [Lemxy/WinRust](https://github.com/Lemxy/WinRust/releases/latest)。
 2. 以管理员身份运行它。
 3. 勾选需要的组件，然后按安装按钮。全新安装时 `rust-explorer` 默认不勾选，勾上它才会替换 Windows 资源管理器外壳（也可以在 topbar 那一行的齿轮里打开 **Shell: rust-explorer** 开关）。组件会按正确顺序安装；某个失败或被跳过不会中断其它组件，窗口里会列出哪里出了问题。
 
