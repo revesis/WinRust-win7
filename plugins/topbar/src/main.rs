@@ -3832,6 +3832,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
+        WM_TIMER if wp == 9 => {
+            KillTimer(hwnd, 9);
+            let h = HOT.get();
+            if h >= 1 && !fly::any_open() {
+                if let Some(f) = pin_folder(h) {
+                    let bar = BAR.load(Relaxed) as HWND;
+                    if !vert() && !(fan::is_open() && fan::folder().eq_ignore_ascii_case(&f)) {
+                        fan::toggle(tip_cx(&bar_layout(bar), h), &f);
+                    }
+                }
+            }
+        }
+        // spring-loading: a drag held over a folder pin or a folder tile unfolds it, so the drop can go deeper
+        WM_TIMER if wp == 10 => fan::spring(),
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
@@ -3925,7 +3939,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             TrackMouseEvent(&mut tme);
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
-                if h != NONE {
+                KillTimer(hwnd, 9);
+                if h != NONE && h >= 1 && pin_folder(h).is_some() {
+                    SetTimer(hwnd, 9, 340, None); // a folder pin: unfold it instead of the tooltip
+                } else if h != NONE {
                     SetTimer(hwnd, 2, 450, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -3933,6 +3950,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => {
             hide_tip(hwnd);
+            KillTimer(hwnd, 9);
             HOT.set(-1);
             InvalidateRect(hwnd, null(), 0);
         }
@@ -4138,6 +4156,7 @@ fn main() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
+        SetTimer(hwnd, 10, 120, None); // spring-loading: a drag resting on a folder unfolds it
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)

@@ -1,6 +1,8 @@
 // A folder pinned on the bar unfolds in an arc above it: the macOS Dock stack gesture drawn in WinRust's glass.
-// Click the pin to unfold, click an item to open it, move away or click elsewhere to close. The fan is a per-pixel
-// alpha window (UpdateLayeredWindow), so the rounded tiles and the icons keep clean antialiased edges on Windows 7.
+// Click (or rest on) the pin to unfold, click a tile to open it, click a folder tile to unfold that one in turn.
+// Holding a drag over a pin or a folder tile unfolds it as well (spring-loading), and dropping on a folder tile
+// moves the dragged files in. The panel is a per-pixel alpha window (UpdateLayeredWindow over a 32bpp DIB that
+// GDI+ draws into), so the rounded tiles and the icons stay antialiased and clicks fall through the gaps.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
@@ -15,9 +17,10 @@ use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingN
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus::*},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
-        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON},
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, SHFileOperationW, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, HDROP, SHFILEOPSTRUCTW},
         WindowsAndMessaging::*,
     },
 };
@@ -25,8 +28,9 @@ use windows_sys::Win32::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const PF_ARGB: i32 = 0x0026_200A; // PixelFormat32bppARGB
 const PF_PARGB: i32 = 0x000E_200B; // PixelFormat32bppPARGB: the shell hands its icons over premultiplied
-const MAX_ITEMS: usize = 11; // icons in the arc; the rest fold into one "+N" tile
+const MAX_ITEMS: usize = 11; // tiles in one arc; the rest fold into one "+N" tile
 const CLOSE_MS: u32 = 400; // grace for the pointer to travel from the bar into the fan
+const SPRING_MS: u64 = 400; // a drag held this long over a folder unfolds it
 const HIDDEN: u32 = 0x2; // FILE_ATTRIBUTE_HIDDEN
 const SYSTEM: u32 = 0x4; // FILE_ATTRIBUTE_SYSTEM
 
@@ -34,6 +38,7 @@ const SYSTEM: u32 = 0x4; // FILE_ATTRIBUTE_SYSTEM
 struct Item {
     path: String,            // what a click opens
     name: String,            // the pill on hover
+    dir: bool,               // a folder: it unfolds instead of opening
     img: Cell<*mut GpImage>, // owned; drawn scaled
     pix: Box<[u32]>,         // the buffer `img` points into, kept alive next to it
 }
@@ -44,7 +49,7 @@ struct Geo {
     y: i32, // window position on screen
     w: i32,
     h: i32,
-    ox: i32,   // the pin's centre inside the window: the origin of the fan
+    ox: i32,   // the pin's or tile's centre inside the window: the origin of the fan
     r: f32,    // radius to a tile's centre
     step: f32, // degrees between two tiles
     half: f32, // half the angle the outermost tiles span
@@ -56,81 +61,142 @@ impl Geo {
     const EMPTY: Geo = Geo { x: 0, y: 0, w: 0, h: 0, ox: 0, r: 0.0, step: 0.0, half: 0.0, tile: 0, top: false };
 }
 
+/// One unfolded folder. Level 0 hangs on the bar's pin, deeper ones on a folder tile of the level before it.
+struct Level {
+    hw: HWND,
+    folder: String,
+    items: Vec<Item>,
+    geo: Geo,
+    hot: Cell<i32>,
+}
+
 thread_local! {
-    static WND: Cell<HWND> = const { Cell::new(null_mut()) };
-    static ITEMS: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
-    static FOLDER: RefCell<String> = const { RefCell::new(String::new()) };
-    static GEO: Cell<Geo> = const { Cell::new(Geo::EMPTY) };
-    static HOT: Cell<i32> = const { Cell::new(-1) };
+    static LEVELS: RefCell<Vec<Level>> = const { RefCell::new(Vec::new()) };
+    // a drag is held over this folder since this moment (spring-loading)
+    static SPRING: Cell<(String, u64)> = const { Cell::new((String::new(), 0)) };
 }
 
 static CLASS: Once = Once::new();
 
 pub fn is_open() -> bool {
-    WND.get() != null_mut()
+    LEVELS.with_borrow(|v| !v.is_empty())
 }
 
-/// The folder on show (lower-case, empty when folded): a bar click on any other button folds it first.
+/// The folder the fan was opened from (lower-case, empty when folded): a bar click on any other button folds it.
 pub fn folder() -> String {
-    FOLDER.with_borrow(|f| f.clone())
+    LEVELS.with_borrow(|v| v.first().map(|l| l.folder.clone()).unwrap_or_default())
 }
 
 /// Unfolds `folder` above the bar button whose centre is `cx`, or folds it back when it is already out.
 pub fn toggle(cx: i32, folder: &str) {
-    let same = is_open() && FOLDER.with_borrow(|f| f == folder);
+    let same = LEVELS.with_borrow(|v| v.len() == 1 && v[0].folder.eq_ignore_ascii_case(folder));
     close();
     if !same {
-        unsafe { show(cx, folder) };
+        unsafe { open_level(cx, crate::bar_top(), folder.to_string(), None) };
     }
 }
 
 pub fn close() {
-    let hw = WND.get();
-    if hw.is_null() {
-        return;
-    }
-    WND.set(null_mut());
-    unsafe { DestroyWindow(hw) };
-    ITEMS.with_borrow_mut(|v| {
-        for it in v.drain(..) {
+    close_from(0);
+}
+
+/// Folds level `i` and everything unfolded from it.
+fn close_from(i: usize) {
+    let doomed: Vec<Level> = LEVELS.with_borrow_mut(|v| if i < v.len() { v.split_off(i) } else { Vec::new() });
+    for lv in doomed {
+        unsafe { DestroyWindow(lv.hw) };
+        for it in lv.items {
             let img = it.img.get();
             if !img.is_null() {
                 unsafe { GdipDisposeImage(img) };
             }
         }
-    });
-    FOLDER.with_borrow_mut(String::clear);
-    HOT.set(-1);
+    }
+    SPRING.set((String::new(), 0));
 }
 
-unsafe fn show(cx: i32, folder: &str) {
-    let items = read_items(folder);
-    if items.is_empty() {
-        crate::open(&crate::wide(folder)); // an empty folder has nothing to unfold
+/// Spring-loading: while a drag is held over a folder pin or a folder tile, unfold it after a moment so the drop
+/// can go one level deeper. Called a few times a second by the bar.
+pub fn spring() {
+    let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0;
+    let (mut p, mut bar_rect): (POINT, RECT) = unsafe { (zeroed(), zeroed()) };
+    unsafe { GetCursorPos(&mut p) };
+    let bar = crate::BAR.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+    unsafe { GetWindowRect(bar, &mut bar_rect) };
+    if !down {
+        SPRING.set((String::new(), 0));
         return;
     }
-    let n = items.len();
-    let tile = crate::sc(46);
-    let gap = crate::sc(58) as f32;
-    let step = if n > 1 { (148.0 / (n - 1) as f32).min(30.0) } else { 0.0 };
-    // keep the tiles a tile apart along the arc; past the screen's height the fan tightens and they overlap a little
-    let need = if n > 1 { gap / step.to_radians() } else { crate::sc(96) as f32 };
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
-    let avail = if crate::at_top() { (screen_h - crate::bar_h()) as f32 } else { crate::bar_top() as f32 };
-    let limit = (avail - tile as f32).max(crate::sc(80) as f32);
-    let r = need.min(limit).max(crate::sc(74) as f32);
-    let half = step * (n - 1) as f32 / 2.0;
-    let ao = (half + step * 0.5).to_radians().abs();
-    let ext = ((r + tile as f32 * 0.62) * ao.sin()).round() as i32 + crate::sc(6);
-    let (w, h) = (ext * 2, (r + tile as f32 * 0.62) as i32 + crate::sc(4));
-    let base = if crate::at_top() { crate::bar_h() } else { crate::bar_top() };
-    let x = (cx - ext).clamp(crate::sc(4), (GetSystemMetrics(SM_CXSCREEN) - w - crate::sc(4)).max(crate::sc(4)));
-    let y = if crate::at_top() { base } else { base - h };
-    GEO.set(Geo { x, y, w, h, ox: cx - x, r, step, half, tile, top: crate::at_top() });
-    ITEMS.with_borrow_mut(|v| *v = items);
-    FOLDER.with_borrow_mut(|f| *f = folder.to_string());
-    HOT.set(-1);
+    // over the bar: a folder pin
+    let mut cand: Option<(String, i32, i32, Option<usize>)> = None; // folder, cx, base y, level to keep
+    if p.x >= bar_rect.left && p.x < bar_rect.right && p.y >= bar_rect.top && p.y < bar_rect.bottom {
+        let h = unsafe { crate::hit(bar, p.x - bar_rect.left, p.y - bar_rect.top) };
+        if h >= 1 {
+            if let Some(f) = crate::pin_folder(h) {
+                cand = Some((f, unsafe { crate::tip_cx(&crate::bar_layout(bar), h) }, bar_rect.top, None));
+            }
+        }
+    } else {
+        // over an unfolded fan: a folder tile
+        let n = LEVELS.with_borrow(|v| v.len());
+        for i in (0..n).rev() {
+            let found = LEVELS.with_borrow(|v| {
+                let lv = v.get(i)?;
+                let k = hit_at(i, p.x, p.y);
+                let it = lv.items.get(k.max(0) as usize)?;
+                (k >= 0).then(|| (k, lv.geo, it.path.clone(), it.dir))
+            });
+            let Some((k, g, path, dir)) = found else { continue };
+            if dir {
+                let (tx, ty) = unsafe { tile_screen(&g, k) };
+                cand = Some((path, tx, ty, Some(i)));
+            }
+            break;
+        }
+    }
+    let Some((folder, cx, base, keep)) = cand else {
+        SPRING.set((String::new(), 0));
+        return;
+    };
+    // already the deepest thing on screen: nothing to unfold
+    let deepest = LEVELS.with_borrow(|v| v.last().map(|l| l.folder.eq_ignore_ascii_case(&folder)).unwrap_or(false));
+    if deepest {
+        SPRING.set((String::new(), 0));
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    let (f, since) = SPRING.take();
+    if !f.eq_ignore_ascii_case(&folder) {
+        SPRING.set((folder, now));
+        return;
+    }
+    if now.saturating_sub(since) < SPRING_MS {
+        SPRING.set((f, since));
+        return;
+    }
+    SPRING.set((String::new(), 0));
+    match keep {
+        None => {
+            close();
+            unsafe { open_level(cx, base, folder, None) };
+        }
+        Some(i) => {
+            close_from(i + 1);
+            unsafe { open_level(cx, base, folder, None) };
+        }
+    }
+}
 
+unsafe fn open_level(cx: i32, base: i32, folder: String, _parent: Option<HWND>) {
+    let items = read_items(&folder);
+    if items.is_empty() {
+        if is_open() {
+            return; // a subfolder with nothing in it: leave the fan as it is
+        }
+        crate::open(&crate::wide(&folder)); // an empty folder has nothing to unfold
+        return;
+    }
+    let geo = layout(cx, base, items.len());
     ensure_class();
     let class = crate::wide("topbar_fan");
     let hw = CreateWindowExW(
@@ -150,9 +216,31 @@ unsafe fn show(cx: i32, folder: &str) {
     if hw.is_null() {
         return;
     }
-    WND.set(hw);
-    composite(hw);
+    LEVELS.with_borrow_mut(|v| v.push(Level { hw, folder, items, geo, hot: Cell::new(-1) }));
+    let idx = LEVELS.with_borrow(|v| v.len()) - 1;
+    DragAcceptFiles(hw, 1); // a drag dropped on a folder tile moves into it
+    composite(idx);
     ShowWindow(hw, SW_SHOWNOACTIVATE);
+}
+
+fn layout(cx: i32, base: i32, n: usize) -> Geo {
+    let tile = crate::sc(46);
+    let gap = crate::sc(58) as f32;
+    let step = if n > 1 { (148.0 / (n - 1) as f32).min(30.0) } else { 0.0 };
+    // keep the tiles a tile apart along the arc; past the screen's height the fan tightens and they overlap a little
+    let need = if n > 1 { gap / step.to_radians() } else { crate::sc(96) as f32 };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let top = crate::at_top();
+    let room = if top { screen_h - base } else { base };
+    let limit = (room as f32 - tile as f32).max(crate::sc(80) as f32);
+    let r = need.min(limit).max(crate::sc(74) as f32);
+    let half = step * (n - 1) as f32 / 2.0;
+    let ao = (half + step * 0.5).to_radians().abs();
+    let ext = ((r + tile as f32 * 0.62) * ao.sin()).round() as i32 + crate::sc(6);
+    let (w, h) = (ext * 2, (r + tile as f32 * 0.62) as i32 + crate::sc(4));
+    let x = (cx - ext).clamp(crate::sc(4), (unsafe { GetSystemMetrics(SM_CXSCREEN) } - w - crate::sc(4)).max(crate::sc(4)));
+    let y = if top { base } else { base - h };
+    Geo { x, y, w, h, ox: cx - x, r, step, half, tile, top }
 }
 
 unsafe fn ensure_class() {
@@ -162,19 +250,27 @@ unsafe fn ensure_class() {
     });
 }
 
+/// Screen position of a tile's centre.
+unsafe fn tile_screen(g: &Geo, i: i32) -> (i32, i32) {
+    let (x, y) = polar(g, -g.half + g.step * i as f32, g.r);
+    (g.x + x as i32, g.y + y as i32)
+}
+
 unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    let Some(idx) = LEVELS.with_borrow(|v| v.iter().position(|l| l.hw == hw)) else { return DefWindowProcW(hw, msg, wp, lp) };
     match msg {
         WM_MOUSEMOVE => {
             KillTimer(hw, 2);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hw, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            let i = hit((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
-            if i != HOT.replace(i) {
-                composite(hw); // the grown tile and the name pill follow the pointer
+            let i = hit_at(idx, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+            let changed = LEVELS.with_borrow(|v| v.get(idx).map(|lv| lv.hot.replace(i) != i).unwrap_or(false));
+            if changed {
+                composite(idx); // the grown tile and the name pill follow the pointer
             }
             0
         }
-        // the pointer left: fold back, unless it comes right back (it has to cross the bar's edge to do that)
+        // the pointer left: fold this level and the ones unfolded from it, unless it comes right back
         WM_MOUSELEAVE => {
             SetTimer(hw, 2, CLOSE_MS, None);
             0
@@ -183,18 +279,31 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             let (mut p, mut r): (POINT, RECT) = (zeroed(), zeroed());
             GetCursorPos(&mut p);
             GetWindowRect(hw, &mut r);
-            if !(p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) {
-                close();
+            // a fan unfolded on top of this one keeps it open: the pointer left this level to go deeper
+            let deeper = LEVELS.with_borrow(|v| v.iter().skip(idx + 1).any(|lv| unsafe {
+                let mut q: RECT = zeroed();
+                GetWindowRect(lv.hw, &mut q);
+                p.x >= q.left && p.x < q.right && p.y >= q.top && p.y < q.bottom
+            }));
+            if !deeper && !(p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) {
+                close_from(idx);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            let i = hit((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+            let i = hit_at(idx, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             if i >= 0 {
-                let path = ITEMS.with_borrow(|v| v.get(i as usize).map(|it| it.path.clone()));
-                close();
-                if let Some(p) = path {
-                    crate::open(&crate::wide(&p));
+                let it = LEVELS.with_borrow(|v| v.get(idx).and_then(|lv| lv.items.get(i as usize).map(|it| (it.path.clone(), it.dir))));
+                let (tx, ty) = LEVELS.with_borrow(|v| v.get(idx).map(|lv| tile_screen(&lv.geo, i))).unwrap_or((0, 0));
+                if let Some((path, dir)) = it {
+                    if dir {
+                        close_from(idx + 1);
+                        open_level(tx, ty + crate::sc(23), path, Some(hw));
+                        LEVELS.with_borrow(|v| v.get(idx).map(|lv| lv.hot.set(i)));
+                    } else {
+                        close();
+                        crate::open(&crate::wide(&path));
+                    }
                 }
             }
             0
@@ -203,26 +312,76 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             close();
             0
         }
+        // a drag dropped on a folder tile moves the files in there
+        WM_DROPFILES => {
+            let hd = wp as HDROP;
+            let (mut pt, mut files): (POINT, Vec<String>) = (zeroed(), Vec::new());
+            DragQueryPoint(hd, &mut pt);
+            let n = DragQueryFileW(hd, u32::MAX, null_mut(), 0);
+            for i in 0..n {
+                let len = DragQueryFileW(hd, i, null_mut(), 0) as usize;
+                let mut b = vec![0u16; len + 1];
+                DragQueryFileW(hd, i, b.as_mut_ptr(), b.len() as u32);
+                files.push(String::from_utf16_lossy(&b[..len]));
+            }
+            DragFinish(hd);
+            let i = hit_at(idx, pt.x, pt.y);
+            let dest = LEVELS.with_borrow(|v| v.get(idx).and_then(|lv| lv.items.get(i.max(0) as usize).filter(|it| it.dir).map(|it| it.path.clone())));
+            if let Some(dest) = dest {
+                move_into(&files, &dest);
+                close();
+            }
+            0
+        }
         _ => DefWindowProcW(hw, msg, wp, lp),
     }
 }
 
-/// Index of the tile under a point in window coordinates, -1 for the air between them.
-unsafe fn hit(x: i32, y: i32) -> i32 {
-    let g = GEO.get();
-    let n = ITEMS.with_borrow(|v| v.len()) as i32;
-    if n == 0 {
-        return -1;
+/// Index of the tile under a point in window coordinates, or -1 for the air between them.
+fn hit_at(idx: usize, x: i32, y: i32) -> i32 {
+    LEVELS.with_borrow(|v| {
+        let Some(lv) = v.get(idx) else { return -1 };
+        let g = lv.geo;
+        let n = lv.items.len() as i32;
+        if n == 0 {
+            return -1;
+        }
+        let yu = if g.top { y } else { g.h - y }; // distance above the base
+        let (dx, dy) = ((x - g.ox) as f32, yu as f32);
+        let a = dx.atan2(dy).to_degrees(); // 0 = straight up, positive to the right
+        let i = if g.step > 0.0 { ((a + g.half) / g.step).round() } else { 0.0 } as i32;
+        let i = i.clamp(0, n - 1);
+        // inside that tile's own square, not just inside its slot
+        let (tx, ty) = polar(&g, -g.half + g.step * i as f32, g.r);
+        let s = g.tile as f32 * 0.62;
+        if (x as f32 - tx).abs() <= s && (y as f32 - ty).abs() <= s {
+            i
+        } else {
+            -1
+        }
+    })
+}
+
+/// Moves dropped files into `dest` (Explorer's own move, so a cross-volume drop copies and the undo stack works).
+fn move_into(files: &[String], dest: &str) {
+    if files.is_empty() {
+        return;
     }
-    let yu = if g.top { y } else { g.h - y }; // distance above the bar
-    let (dx, dy) = ((x - g.ox) as f32, yu as f32);
-    let a = dx.atan2(dy).to_degrees(); // 0 = straight up, positive to the right
-    let i = if g.step > 0.0 { ((a + g.half) / g.step).round() } else { 0.0 } as i32;
-    let i = i.clamp(0, n - 1);
-    // inside that tile's own square, not just inside its slot
-    let (tx, ty) = polar(&g, -g.half + g.step * i as f32, g.r);
-    let s = g.tile as f32 * 0.62;
-    if (x as f32 - tx).abs() <= s && (y as f32 - ty).abs() <= s { i } else { -1 }
+    let mut from: Vec<u16> = Vec::new();
+    for f in files {
+        from.extend(f.encode_utf16());
+        from.push(0);
+    }
+    from.push(0); // SHFileOperation wants a double NUL
+    let mut to: Vec<u16> = dest.encode_utf16().collect();
+    to.push(0);
+    to.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { zeroed() };
+    op.wFunc = FO_MOVE;
+    op.pFrom = from.as_ptr();
+    op.pTo = to.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16;
+    unsafe { SHFileOperationW(&mut op) };
 }
 
 /// Children of `folder`, folders first then by name, hidden ones left out (the file manager hides them too).
@@ -252,21 +411,21 @@ unsafe fn read_items(folder: &str) -> Vec<Item> {
     v.truncate(MAX_ITEMS);
     let mut out: Vec<Item> = v
         .iter()
-        .map(|(_, lower, p)| {
+        .map(|(dir, lower, p)| {
             let name = std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| lower.clone());
-            new_item(&name, p)
+            new_item(&name, p, *dir)
         })
         .collect();
     if rest > 0 {
-        out.push(new_item(&format!("+{rest}"), folder));
+        out.push(new_item(&format!("+{rest}"), folder, true));
     }
     out
 }
 
-unsafe fn new_item(label: &str, path: &str) -> Item {
+unsafe fn new_item(label: &str, path: &str, dir: bool) -> Item {
     let size = crate::sc(64).max(48);
     let (img, pix) = load_icon(path, size);
-    Item { path: path.to_string(), name: label.to_string(), img: Cell::new(img), pix }
+    Item { path: path.to_string(), name: label.to_string(), dir, img: Cell::new(img), pix }
 }
 
 /// The shell's own icon for a path, wrapped for GDI+ with the premultiplied alpha it comes with.
@@ -312,20 +471,22 @@ fn polar(g: &Geo, a: f32, r: f32) -> (f32, f32) {
     (x, if g.top { yu } else { g.h as f32 - yu })
 }
 
-unsafe fn composite(hw: HWND) {
-    let g = GEO.get();
+unsafe fn composite(idx: usize) {
+    let (g, hot, tile) = LEVELS.with_borrow(|v| match v.get(idx) {
+        Some(lv) => (lv.geo, lv.hot.get(), lv.geo.tile as f32),
+        None => (Geo::EMPTY, -1, 0.0),
+    });
     let (w, h) = (g.w, g.h);
     if w <= 0 || h <= 0 {
         return;
     }
-    let hot = HOT.get();
-    let tile = g.tile as f32;
+    let hw = LEVELS.with_borrow(|v| v.get(idx).map(|lv| lv.hw)).unwrap_or(null_mut());
 
     // the name pill under the pointer's tile, laid out first so the tiles are drawn over it
     let mut pill = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut label = String::new();
     if hot >= 0 {
-        label = ITEMS.with_borrow(|v| v.get(hot as usize).map(|it| it.name.clone())).unwrap_or_default();
+        label = LEVELS.with_borrow(|v| v.get(idx).and_then(|lv| lv.items.get(hot as usize).map(|it| it.name.clone()))).unwrap_or_default();
         let dc = CreateCompatibleDC(null_mut());
         let face = crate::wide(ui_face());
         let f = CreateFontW(-crate::sc(12), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -362,27 +523,37 @@ unsafe fn composite(hw: HWND) {
 
     if pill.right > pill.left {
         if let Some(p) = rrect(pill.left as f32, pill.top as f32, (pill.right - pill.left) as f32, (pill.bottom - pill.top) as f32, crate::sc(9) as f32) {
-            fill(gr, p, argb(0xFF, mix(pal().bg, rgb(0, 0, 0), 0.35)));
+            fill(gr, p, argb(0xFF, mix(pal().bg, rgb(0, 0, 0), 0.30)));
             GdipDeletePath(p);
         }
     }
 
     // a glass tile per item along the arc: the pointer's one grows and brightens, as a Dock icon does
-    ITEMS.with_borrow(|items| {
-        for (i, it) in items.iter().enumerate() {
+    let rad = crate::sc(11) as f32;
+    LEVELS.with_borrow(|v| {
+        let Some(lv) = v.get(idx) else { return };
+        for (i, it) in lv.items.iter().enumerate() {
             let i = i as i32;
             let on = i == hot;
             let s = if on { tile * 1.1 } else { tile };
             let (x, y) = polar(&g, -g.half + g.step * i as f32, g.r);
             let (left, top) = (x - s * 0.5, y - s * 0.5);
-            if let Some(p) = rrect(left + 1.0, top + 2.0, s, s, crate::sc(11) as f32) {
-                fill(gr, p, argb(0x22, rgb(0, 0, 0)));
+            // a soft drop shadow, then the glass: darker at the bottom, lighter at the top, like Aero's buttons
+            if let Some(p) = rrect(left + 1.0, top + 2.0, s, s, rad) {
+                fill(gr, p, argb(0x2E, rgb(0, 0, 0)));
                 GdipDeletePath(p);
             }
-            if let Some(p) = rrect(left, top, s, s, crate::sc(11) as f32) {
-                let a = if on { 0xF8 } else { 0xE8 };
-                fill(gr, p, argb(a, mix(pal().bg, pal().text, if on { 0.28 } else { 0.16 })));
-                let edge = if on { argb(0xB0, pal().accent) } else { argb(0x58, mix(pal().bg, pal().text, 0.50)) };
+            if let Some(p) = rrect(left, top, s, s, rad) {
+                fill(gr, p, argb(if on { 0xF8 } else { 0xEC }, mix(pal().bg, pal().text, if on { 0.30 } else { 0.18 })));
+                GdipDeletePath(p);
+            }
+            // the sheen: the top half lit, the very top edge brighter still
+            if let Some(p) = rrect(left + 1.0, top + 1.0, s - 2.0, s * 0.5, rad) {
+                fill(gr, p, argb(if on { 0x2A } else { 0x1C }, 0xFFFFFF));
+                GdipDeletePath(p);
+            }
+            if let Some(p) = rrect(left, top, s, s, rad) {
+                let edge = if on { argb(0xC0, pal().accent) } else { argb(0x66, mix(rgb(255, 255, 255), pal().text, 0.55)) };
                 if let Some(pen) = pen(edge, 1.0) {
                     GdipDrawPath(gr, pen, p);
                     GdipDeletePen(pen);
