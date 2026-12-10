@@ -5,7 +5,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     mem::{size_of, zeroed},
     os::windows::fs::MetadataExt,
@@ -147,6 +147,7 @@ struct FanState {
 thread_local! {
     static FAN: RefCell<Option<FanState>> = const { RefCell::new(None) };
     static SPRING: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
+    static WHEEL_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
 }
 
 static CLASS: Once = Once::new();
@@ -169,7 +170,41 @@ pub fn toggle(cx: i32, folder: &str) {
     }
 }
 
+unsafe extern "system" fn wheel_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if n >= 0 && w == WM_MOUSEWHEEL as usize {
+        let info = *(l as *const MSLLHOOKSTRUCT);
+        let delta = ((info.mouseData >> 16) as i16) as i32;
+        if delta != 0 {
+            let target = FAN.with_borrow(|f| {
+                let s = f.as_ref()?;
+                let g = &s.geo;
+                if info.pt.x >= g.x && info.pt.x < g.x + g.w && info.pt.y >= g.y && info.pt.y < g.y + g.h {
+                    Some(s.hw)
+                } else {
+                    None
+                }
+            });
+            if let Some(hw) = target {
+                PostMessageW(hw, WM_MOUSEWHEEL, (delta as i16 as u16 as usize) << 16, 0);
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), n, w, l)
+}
+
+unsafe fn wheel_watch(on: bool) {
+    let old = WHEEL_HOOK.replace(null_mut());
+    if !old.is_null() {
+        UnhookWindowsHookEx(old);
+    }
+    if on {
+        WHEEL_HOOK.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), GetModuleHandleW(std::ptr::null()), 0));
+    }
+}
+
 pub fn close() {
+    unsafe { wheel_watch(false) };
     let hw = FAN.with_borrow_mut(|f| f.take().map(|s| s.hw));
     if let Some(hw) = hw {
         unsafe {
@@ -307,6 +342,7 @@ unsafe fn open_root(cx: i32, base: i32, folder: String) {
     });
 
     DragAcceptFiles(hw, 1);
+    wheel_watch(true);
     SetTimer(hw, 1, ANIM_MS, None);
     composite();
     ShowWindow(hw, SW_SHOWNOACTIVATE);
@@ -617,6 +653,7 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_MOUSEWHEEL => {
+            KillTimer(hw, 2);
             let delta = ((wp >> 16) as i16) as i32;
             if delta != 0 {
                 handle_wheel(delta);
@@ -624,6 +661,8 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_TIMER if wp == 1 => {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
             FAN.with_borrow_mut(|f| {
                 let Some(s) = f.as_mut() else { return };
                 s.anim_angle = (s.anim_angle + 1.4) % 360.0;
@@ -641,7 +680,13 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
                 }
 
                 ensure_visible_icons(&s.entries, &mut s.icons, s.scroll_pos);
-                if let Some((mx, my)) = s.last_mouse {
+                let g = &s.geo;
+                if pt.x >= g.x && pt.x < g.x + g.w && pt.y >= g.y && pt.y < g.y + g.h {
+                    let mx = pt.x - g.x;
+                    let my = pt.y - g.y;
+                    s.last_mouse = Some((mx, my));
+                    s.hot = hit_at_live(s, mx, my);
+                } else if let Some((mx, my)) = s.last_mouse {
                     s.hot = hit_at_live(s, mx, my);
                 }
             });
