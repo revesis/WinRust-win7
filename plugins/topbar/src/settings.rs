@@ -314,7 +314,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 DestroyWindow(WIN.get()); // an action on the windows: this one gets out of the way, as the menu did
                 tile_windows();
             })
-            .hint("Ctrl+Alt+T"),
+            .hint("Ctrl+Alt+Shift+T"),
             head(t!("Несколько мониторов", "Several monitors", ja: "複数のモニター", pt: "Vários monitores", zh: "多显示器")),
             toggle(t!("Панель на каждом мониторе", "A bar on every monitor", ja: "すべてのモニターにバー", pt: "Uma barra em cada monitor", zh: "每个显示器都有任务栏"), second::enabled(), || {
                 second::set_enabled(!second::enabled());
