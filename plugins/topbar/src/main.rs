@@ -34,6 +34,7 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
+mod fan; // a pinned folder unfolds in an arc above the bar
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -3262,6 +3263,12 @@ fn proc_args(pid: u32) -> String {
     rest.trim().to_string()
 }
 
+/// The folder a bar button's pin stands for, when its shortcut points at one (lower-case). None for anything else.
+fn pin_folder(h: i32) -> Option<String> {
+    let pin = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| b.pin))?;
+    PINS.with_borrow(|p| p.get(pin).and_then(|x| (!x.target.is_empty() && std::path::Path::new(&x.target).is_dir()).then(|| x.target.clone())))
+}
+
 /// Pins an app: a shortcut to its exe (with `args`) in the folder where Windows keeps taskbar pins.
 /// A dropped .lnk is copied as it is, so its arguments (browser profile) and icon stay. Already pinned (same target and
 /// arguments) = nothing.
@@ -3682,8 +3689,19 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(),
         1.. => {
-            let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))))).unwrap_or_default());
+            let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone())))))).unwrap_or_default();
+            // a pin whose shortcut points at a folder: the click unfolds it instead of opening a window
+            let fold = pin_folder(h).unwrap_or_default();
             match (wins.first(), left) {
+                // the macOS gesture: a folder pin unfolds over the bar, whatever windows that folder has open
+                (_, true) if !fold.is_empty() => {
+                    let bar = BAR.load(Relaxed) as HWND;
+                    if vert() {
+                        open(&wide(&fold)); // a side bar has no room for an arc over it
+                    } else {
+                        fan::toggle(tip_cx(&bar_layout(bar), h), &fold);
+                    }
+                }
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => lnk.iter().for_each(|l| {
                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
@@ -3933,6 +3951,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let y = (lp >> 16) as i16 as i32;
             let h = hit(hwnd, x, y);
             if msg == WM_LBUTTONDOWN {
+                // a click on the bar folds an open fan, unless it is the very pin that opened it (that one toggles)
+                if fan::is_open() && !pin_folder(h).is_some_and(|f| f.eq_ignore_ascii_case(&fan::folder())) {
+                    fan::close();
+                }
                 if let Some(button) = button_key(h) {
                     BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false }));
                     SetCapture(hwnd);
@@ -3984,6 +4006,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
+            fan::close(); // a fan outlives nothing: it would sit on the desktop with no bar to belong to
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;

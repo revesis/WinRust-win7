@@ -1,9 +1,8 @@
 //! The notifications under the calendar (#126): Windows keeps them, UserNotificationListener reads and dismisses them.
 //! The calls wait, so they run in a thread; the flyout paints the last answer.
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering::Relaxed},
-};
+use std::sync::Mutex;
+#[cfg(not(target_vendor = "win7"))]
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 #[cfg(not(target_vendor = "win7"))]
 use windows::UI::Notifications::{KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus, NotificationKinds, UserNotification};
 
@@ -75,6 +74,7 @@ pub fn refresh() {}
 
 /// Notifications that came since the last look, for the bar's pop-up.
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+#[cfg_attr(target_vendor = "win7", allow(dead_code))]
 static SEEN: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
 /// What is new in `now`; the first look only remembers.
