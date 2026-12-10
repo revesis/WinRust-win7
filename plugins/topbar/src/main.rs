@@ -168,7 +168,7 @@ const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our powe
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+Shift+T
-const GIT_BASH: u32 = WM_APP + 21; // posted by the keyboard hook: Ctrl+Alt+T = the git-bash window (wp 1: adopt a freshly started one)
+const GIT_BASH: u32 = WM_APP + 21; // posted by the keyboard hook: Ctrl+Alt+T = start a git-bash window
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
@@ -2405,54 +2405,21 @@ pub(crate) unsafe fn bring(w: HWND) {
     }
 }
 
-/// The git-bash window Ctrl+Alt+T summoned last (0: none yet).
-static BASH_WIN: AtomicIsize = AtomicIsize::new(0);
 const GIT_BASH_EXE: &str = r"C:\Git\git-bash.exe";
-const MINTTY_EXE: &str = r"c:\git\usr\bin\mintty.exe";
 
-/// Ctrl+Alt+T: the terminal summoned last comes forward; the first press starts one. git-bash.exe only spawns a mintty
-/// and exits, so the new window is picked up afterwards — by its exe, and only among windows that were not there before,
-/// or the user's other git-bash windows (and the one this bar itself runs in) would be grabbed instead.
+/// Ctrl+Alt+T: always open a fresh git-bash in the user's home folder. git-bash.exe is only a launcher that spawns a
+/// mintty and exits, so there is no window to keep: every press gets its own terminal.
 unsafe fn summon_git_bash() {
-    let w = BASH_WIN.load(Relaxed) as HWND;
-    if !w.is_null() && IsWindow(w) != 0 {
-        bring(w);
-        return;
-    }
-    BASH_WIN.store(0, Relaxed);
     if !PathBuf::from(GIT_BASH_EXE).is_file() {
         return;
     }
-    std::thread::spawn(|| {
-        let before = mintty_windows().into_iter().map(|(_, pid)| pid).collect::<Vec<u32>>();
-        if !winrust_common::launch::program(GIT_BASH_EXE) {
-            return;
-        }
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            if let Some((h, _)) = mintty_windows().into_iter().find(|(_, pid)| !before.contains(pid)) {
-                BASH_WIN.store(h as isize, Relaxed);
-                unsafe { PostMessageW(BAR.load(Relaxed) as HWND, GIT_BASH, 1, 0) };
-                return;
-            }
-        }
-    });
-}
-
-/// Top-level windows of git-bash's mintty (visible, titled), with their process ids.
-unsafe fn mintty_windows() -> Vec<(HWND, u32)> {
-    unsafe extern "system" fn each(h: HWND, p: LPARAM) -> i32 {
-        let out = &mut *(p as *mut Vec<(HWND, u32)>);
-        if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && GetWindowTextLengthW(h) > 0 && exe_of(h) == MINTTY_EXE {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, &mut pid);
-            out.push((h, pid));
-        }
-        1
+    if IsUserAnAdmin() != 0 {
+        // launch::as_session_user already starts in USERPROFILE; keep the normal-token path when we run as admin
+        let _ = winrust_common::launch::program(GIT_BASH_EXE);
+    } else {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let _ = std::process::Command::new(GIT_BASH_EXE).current_dir(home).spawn();
     }
-    let mut v: Vec<(HWND, u32)> = Vec::new();
-    EnumWindows(Some(each), &mut v as *mut _ as LPARAM);
-    v
 }
 
 /// Fills `r` (right / bottom exclusive) in colour `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased
@@ -3930,12 +3897,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
-        GIT_BASH if wp == 1 => {
-            let w = BASH_WIN.load(Relaxed) as HWND;
-            if !w.is_null() && IsWindow(w) != 0 {
-                bring(w);
-            }
-        }
         GIT_BASH => summon_git_bash(),
         ALT_UP if wp == 2 => alt_close(),
         ALT_UP => alt_done(wp == 1),

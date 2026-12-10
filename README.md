@@ -151,7 +151,7 @@ The gear at the left end of the bar opens **Bar settings**; a style picked on it
 | **Windows 98** (BETA) | Classic grey with a navy accent, square corners, Tahoma. Colours, corners and font only: no 3D bevels yet |
 | **Windows 7** (BETA) | Aero-like glass blue with white text |
 
-The settings window also sets the bar position (bottom, top, left or right: a side bar shows icons only and the panels open next to it), icon size, and auto-hide. Ctrl+Alt+Shift+T tiles the open windows, and Ctrl+Alt+T summons a git-bash window (`C:\Git\git-bash.exe`, or wherever that path is installed).
+The settings window also sets the bar position (bottom, top, left or right: a side bar shows icons only and the panels open next to it), icon size, and auto-hide. Ctrl+Alt+Shift+T tiles the open windows, and Ctrl+Alt+T opens a new git-bash window (`C:\Git\git-bash.exe`) in your user profile — one per press.
 
 The choice is stored in `%ProgramData%\WinRust\style.txt`.
 
