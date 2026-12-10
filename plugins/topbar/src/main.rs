@@ -411,6 +411,17 @@ unsafe fn tf_progress(n: i32) -> f32 {
     ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
 }
 
+/// A tray icon held down in the overflow panel: dragging it onto the bar moves it to the visible tray, a plain click
+/// still activates the app. Mouse capture keeps the whole gesture inside fly_proc even after the pointer leaves the panel.
+struct TrayDrag {
+    t: (HWND, u32, u32, u32),
+    key: String,
+    x: i32,
+    y: i32,
+    moved: bool,
+}
+thread_local! { static FDRAG: RefCell<Option<TrayDrag>> = const { RefCell::new(None) }; }
+
 unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let cell_at = |lp: LPARAM| -> i32 {
         let (x, y) = ((lp & 0xffff) as i16 as i32 - sc(8), ((lp >> 16) & 0xffff) as i16 as i32 - sc(8));
@@ -471,7 +482,16 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if FHOT.replace(cell_at(lp)) != cell_at(lp) {
+            if FDRAG.with_borrow(|d| d.is_some()) {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                FDRAG.with_borrow_mut(|d| {
+                    if let Some(d) = d {
+                        if (x - d.x).abs() >= sc(4) || (y - d.y).abs() >= sc(4) {
+                            d.moved = true;
+                        }
+                    }
+                });
+            } else if FHOT.replace(cell_at(lp)) != cell_at(lp) {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -481,17 +501,54 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN => {
             let i = cell_at(lp);
             let ti = over_idx().get(i.max(0) as usize).and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))));
             if let (true, Some((t, key))) = (i >= 0, ti) {
+                FDRAG.set(Some(TrayDrag { t, key, x: (lp & 0xffff) as i16 as i32, y: (lp >> 16) as i16 as i32, moved: false }));
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            // take first: ReleaseCapture sends WM_CAPTURECHANGED, which otherwise clears the drag before we read it
+            let drag = FDRAG.take();
+            ReleaseCapture();
+            if let Some(d) = drag {
+                let (mut x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let mut p = POINT { x, y };
+                ClientToScreen(hwnd, &mut p);
+                let bar = BAR.load(Relaxed) as HWND;
+                let mut r: RECT = zeroed();
+                GetWindowRect(bar, &mut r);
+                let over_bar = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+                if d.moved && over_bar {
+                    toggle_shown(&d.key); // dragged out of the overflow onto the bar: the same thing middle click does
+                    InvalidateRect(bar, null(), 0);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                    InvalidateRect(bar, null(), 0); // the bar's chevron turns with it
+                    tray_click(d.t, true);
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            FDRAG.take();
+            0
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let i = cell_at(lp);
+            let ti = over_idx().get(i.max(0) as usize).and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
+            if let (true, Some(t)) = (i >= 0, ti) {
                 if msg == WM_MBUTTONDOWN {
-                    toggle_shown(&key);
+                    let key = over_idx().get(i as usize).and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| x.key.clone())));
+                    if let Some(key) = key { toggle_shown(&key); }
                     InvalidateRect(hwnd, null(), 0);
                 } else {
                     ShowWindow(hwnd, SW_HIDE);
                     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-                    tray_click(t, msg == WM_LBUTTONDOWN);
+                    tray_click(t, false);
                 }
             }
             0
