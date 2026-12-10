@@ -39,6 +39,7 @@ struct Item {
     path: String,            // what a click opens
     name: String,            // the pill on hover
     dir: bool,               // a folder: it unfolds instead of opening
+    more: bool,              // the "+N" tile: it opens the folder itself, never another fan of it
     img: Cell<*mut GpImage>, // owned; drawn scaled
     pix: Box<[u32]>,         // the buffer `img` points into, kept alive next to it
 }
@@ -188,6 +189,10 @@ pub fn spring() {
 }
 
 unsafe fn open_level(cx: i32, base: i32, folder: String, _parent: Option<HWND>) {
+    // a tile that points back at the folder already unfolded (a junction, a shortcut) must not stack forever
+    if LEVELS.with_borrow(|v| v.len() >= 5 || v.last().is_some_and(|l| l.folder.eq_ignore_ascii_case(&folder))) {
+        return;
+    }
     let items = read_items(&folder);
     if items.is_empty() {
         if is_open() {
@@ -293,10 +298,14 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
         WM_LBUTTONDOWN => {
             let i = hit_at(idx, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             if i >= 0 {
-                let it = LEVELS.with_borrow(|v| v.get(idx).and_then(|lv| lv.items.get(i as usize).map(|it| (it.path.clone(), it.dir))));
+                let it = LEVELS.with_borrow(|v| v.get(idx).and_then(|lv| lv.items.get(i as usize).map(|it| (it.path.clone(), it.dir, it.more))));
                 let (tx, ty) = LEVELS.with_borrow(|v| v.get(idx).map(|lv| tile_screen(&lv.geo, i))).unwrap_or((0, 0));
-                if let Some((path, dir)) = it {
-                    if dir {
+                if let Some((path, dir, more)) = it {
+                    if more {
+                        // "+N" is the rest of this very folder: a fan of it would only repeat itself
+                        close();
+                        crate::open(&crate::wide(&path));
+                    } else if dir {
                         close_from(idx + 1);
                         open_level(tx, ty + crate::sc(23), path, Some(hw));
                         LEVELS.with_borrow(|v| v.get(idx).map(|lv| lv.hot.set(i)));
@@ -413,19 +422,19 @@ unsafe fn read_items(folder: &str) -> Vec<Item> {
         .iter()
         .map(|(dir, lower, p)| {
             let name = std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| lower.clone());
-            new_item(&name, p, *dir)
+            new_item(&name, p, *dir, false)
         })
         .collect();
     if rest > 0 {
-        out.push(new_item(&format!("+{rest}"), folder, true));
+        out.push(new_item(&format!("+{rest}"), folder, true, true));
     }
     out
 }
 
-unsafe fn new_item(label: &str, path: &str, dir: bool) -> Item {
+unsafe fn new_item(label: &str, path: &str, dir: bool, more: bool) -> Item {
     let size = crate::sc(64).max(48);
     let (img, pix) = load_icon(path, size);
-    Item { path: path.to_string(), name: label.to_string(), dir, img: Cell::new(img), pix }
+    Item { path: path.to_string(), name: label.to_string(), dir, more, img: Cell::new(img), pix }
 }
 
 /// The shell's own icon for a path, wrapped for GDI+ with the premultiplied alpha it comes with.
