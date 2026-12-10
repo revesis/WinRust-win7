@@ -5,7 +5,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     os::windows::fs::MetadataExt,
     ptr::null_mut,
@@ -137,6 +137,39 @@ struct FanState {
 thread_local! {
     static FAN: RefCell<Option<FanState>> = const { RefCell::new(None) };
     static SPRING: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
+    static WHEEL_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+}
+
+/// The panel never takes the focus (the bar must not steal it from the window the user was typing in), and Windows 7
+/// hands the wheel to the focused window only (#314-style): a low-level hook is the one way to scroll a panel that
+/// cannot be focused. It lives only while the fan is open, and swallows the turn so the bar does not read it as volume.
+unsafe extern "system" fn wheel_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if n >= 0 && w == WM_MOUSEWHEEL as usize {
+        let pt = (*(l as *const MSLLHOOKSTRUCT)).pt;
+        let hw = FAN.with_borrow(|f| f.as_ref().map(|s| s.hw)).filter(|h| !h.is_null());
+        if let Some(hw) = hw {
+            let mut r: RECT = zeroed();
+            GetWindowRect(hw, &mut r);
+            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                let delta = (((*(l as *const MSLLHOOKSTRUCT)).mouseData >> 16) as i16) as i32;
+                if delta != 0 {
+                    switch_page(if delta > 0 { -1 } else { 1 });
+                }
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), n, w, l)
+}
+
+unsafe fn wheel_watch(on: bool) {
+    let old = WHEEL_HOOK.replace(null_mut());
+    if !old.is_null() {
+        UnhookWindowsHookEx(old);
+    }
+    if on {
+        WHEEL_HOOK.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), GetModuleHandleW(std::ptr::null()), 0));
+    }
 }
 
 static CLASS: Once = Once::new();
@@ -160,6 +193,7 @@ pub fn toggle(cx: i32, folder: &str) {
 }
 
 pub fn close() {
+    unsafe { wheel_watch(false) };
     let hw = FAN.with_borrow_mut(|f| f.take().map(|s| s.hw));
     if let Some(hw) = hw {
         unsafe {
@@ -295,6 +329,7 @@ unsafe fn open_root(cx: i32, base: i32, folder: String) {
     SetTimer(hw, 1, ANIM_MS, None);
     composite();
     ShowWindow(hw, SW_SHOWNOACTIVATE);
+    wheel_watch(true);
 }
 
 unsafe fn drill_into(folder: String) {
