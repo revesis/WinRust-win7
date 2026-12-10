@@ -30,6 +30,9 @@
 
 ![The WinRust bar with its settings menu, Ruby theme](docs/screenshots/taskbar.webp)
 
+> [!NOTE]
+> **Downstream repository.** This repository is a downstream fork of **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)** and only maintains the Windows 7 port (see [Windows 7](#windows-7)). The original project, its documentation and the Windows 10/11 builds live upstream: <https://github.com/Lemxy/WinRust>.
+
 > [!WARNING]
 > **Read this first.** WinRust turns off Windows Search, hides the taskbar and can turn off Explorer as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is created before install, but try it on a spare machine or a VM first.
 

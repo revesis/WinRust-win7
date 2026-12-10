@@ -30,6 +30,9 @@
 
 <p align="center"><img src="assets/th.jpg" alt="WinRust" width="480"></p>
 
+> [!NOTE]
+> **下游仓库。** 本仓库是 **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)** 的下游分支，只维护 Windows 7 移植版本（见 [Windows 7 移植版](#windows-7-移植版)）。原项目、文档以及 Windows 10/11 版本都在上游仓库：<https://github.com/Lemxy/WinRust>。
+
 > [!WARNING]
 > **请先读这里。** WinRust 会关闭 Windows 搜索、隐藏任务栏，还可以把资源管理器当作外壳关掉。exe 没有代码签名，SmartScreen 会报警。安装前会创建还原点，但仍建议先在一台备用机器或虚拟机里试。
 
