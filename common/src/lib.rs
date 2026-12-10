@@ -10,7 +10,9 @@ use std::{
     sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
 };
 
+pub mod com;
 pub mod desktop;
+pub mod dpi;
 pub mod eco;
 pub mod fg;
 pub mod journal;

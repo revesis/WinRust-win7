@@ -16,9 +16,17 @@
 #[macro_use]
 extern crate winrust_common;
 mod audio;
+#[cfg(not(target_vendor = "win7"))]
+mod bt;
+#[cfg(target_vendor = "win7")]
+#[path = "bt_win7.rs"]
 mod bt;
 mod display;
 mod ext;
+#[cfg(not(target_vendor = "win7"))]
+mod hotspot;
+#[cfg(target_vendor = "win7")]
+#[path = "hotspot_win7.rs"]
 mod hotspot;
 mod menu;
 mod net;
@@ -40,7 +48,7 @@ use windows_sys::Win32::{
         Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
         SystemInformation::*,
     },
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -2166,7 +2174,7 @@ fn main() {
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = winrust_common::dpi::system_dpi();
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));

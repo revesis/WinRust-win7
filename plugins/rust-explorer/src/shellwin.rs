@@ -14,6 +14,8 @@ use windows::{
         UI::{Controls::*, Shell::Common::ITEMIDLIST, Shell::*, WindowsAndMessaging::*},
     },
 };
+// ole32's CoTaskMemFree: the `windows` crate binds it to combase.dll, absent on Windows 7
+use winrust_common::com::co_task_mem_free as CoTaskMemFree;
 
 /// Posted to the window when the shell wants a file selected: lp = Box<PathBuf>. The shell calls us on an RPC thread, so the UI does the work.
 pub const WM_SHELL_SELECT: u32 = WM_APP + 6;

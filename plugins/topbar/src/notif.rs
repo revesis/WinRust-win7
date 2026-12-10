@@ -4,6 +4,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering::Relaxed},
 };
+#[cfg(not(target_vendor = "win7"))]
 use windows::UI::Notifications::{KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus, NotificationKinds, UserNotification};
 
 #[derive(Clone)]
@@ -18,13 +19,16 @@ pub const ROWS: usize = 3;
 
 /// None: not read yet or Windows does not let us.
 pub static LIST: Mutex<Option<Vec<Note>>> = Mutex::new(None);
+#[cfg(not(target_vendor = "win7"))]
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// One line out of a toast's text elements.
+#[cfg(not(target_vendor = "win7"))]
 fn one_line(parts: &[String]) -> String {
     parts.iter().flat_map(|p| p.split_whitespace()).collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(not(target_vendor = "win7"))]
 fn note(n: &UserNotification) -> windows::core::Result<Note> {
     let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
     let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
@@ -32,6 +36,7 @@ fn note(n: &UserNotification) -> windows::core::Result<Note> {
     Ok(Note { id: n.Id()?, app, text: one_line(&parts) })
 }
 
+#[cfg(not(target_vendor = "win7"))]
 fn read() -> windows::core::Result<Option<Vec<Note>>> {
     let l = UserNotificationListener::Current()?;
     if l.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
@@ -44,6 +49,7 @@ fn read() -> windows::core::Result<Option<Vec<Note>>> {
 }
 
 /// Runs `f` on the listener (if given), then reads the list again. One thread at a time.
+#[cfg(not(target_vendor = "win7"))]
 fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
     if BUSY.swap(true, Relaxed) && f.is_none() {
         return;
@@ -58,15 +64,21 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
     });
 }
 
+#[cfg(not(target_vendor = "win7"))]
 pub fn refresh() {
     run(None);
 }
+
+/// Windows 7 has no notification store (UserNotificationListener is Win10): nothing to show.
+#[cfg(target_vendor = "win7")]
+pub fn refresh() {}
 
 /// Notifications that came since the last look, for the bar's pop-up.
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 static SEEN: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
 /// What is new in `now`; the first look only remembers.
+#[cfg_attr(target_vendor = "win7", allow(dead_code))]
 fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
     let old = seen.replace(now.iter().map(|n| n.id).collect());
     old.map(|o| now.iter().filter(|n| !o.contains(&n.id)).cloned().collect()).unwrap_or_default()
@@ -74,6 +86,7 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
 
 /// Looks for new notifications and tells the bar; nothing pops up over a game, a presentation or in quiet hours.
 // shortcut: asked every 4 s; Windows gives its own event only to packaged apps
+#[cfg(not(target_vendor = "win7"))]
 pub fn poll() {
     if BUSY.swap(true, Relaxed) {
         return;
@@ -95,6 +108,7 @@ pub fn poll() {
 }
 
 /// The row has room for one line: the whole text in a box (#339).
+#[cfg(not(target_vendor = "win7"))]
 pub fn open(id: u32) {
     let Some(n) = LIST.lock().unwrap().iter().flatten().find(|n| n.id == id).cloned() else { return };
     std::thread::spawn(move || {
@@ -104,6 +118,7 @@ pub fn open(id: u32) {
     });
 }
 
+#[cfg(not(target_vendor = "win7"))]
 pub fn dismiss(id: u32) {
     if let Some(v) = LIST.lock().unwrap().as_mut() {
         v.retain(|n| n.id != id); // the row goes at once; the read after corrects it
@@ -111,6 +126,7 @@ pub fn dismiss(id: u32) {
     run(Some(Box::new(move |l| _ = l.RemoveNotification(id))));
 }
 
+#[cfg(not(target_vendor = "win7"))]
 pub fn clear() {
     let ids: Vec<u32> = LIST.lock().unwrap().as_mut().map(|v| v.drain(..).map(|n| n.id).collect()).unwrap_or_default();
     run(Some(Box::new(move |l| {
@@ -120,6 +136,16 @@ pub fn clear() {
         }
     })));
 }
+
+/// Windows 7: a list that is always empty, so the row actions never find an id.
+#[cfg(target_vendor = "win7")]
+pub fn poll() {}
+#[cfg(target_vendor = "win7")]
+pub fn open(_id: u32) {}
+#[cfg(target_vendor = "win7")]
+pub fn dismiss(_id: u32) {}
+#[cfg(target_vendor = "win7")]
+pub fn clear() {}
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +160,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_vendor = "win7"))]
     fn toast_lines_become_one() {
         assert_eq!(super::one_line(&["Title".into(), "two\r\n lines".into(), String::new()]), "Title two lines");
     }

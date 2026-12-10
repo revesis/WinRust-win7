@@ -1264,6 +1264,13 @@ fn is_host(exe: &str) -> bool {
 }
 
 /// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
+/// Windows 7 has no Store apps and no GetApplicationUserModelId (Windows 8+).
+#[cfg(target_vendor = "win7")]
+unsafe fn store_icon(_frame: HWND) -> HICON {
+    null_mut()
+}
+
+#[cfg(not(target_vendor = "win7"))]
 unsafe fn store_icon(frame: HWND) -> HICON {
     use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     let core = FindWindowExW(frame, null_mut(), wide("Windows.UI.Core.CoreWindow").as_ptr(), null());
@@ -1300,6 +1307,13 @@ fn msix_family(target: &str) -> Option<(String, String)> {
 /// A pin of a Store (MSIX) app points into its versioned package folder, which is gone after every app update
 /// ("Windows cannot find ...\Claude_5.11492.5.0_x64__...\claude.exe"). Re-points the .lnk to the installed version.
 /// Returns the new target (lower-case), None if the target exists or is not in a package.
+/// Windows 7 has no MSIX packages (GetPackagesByPackageFamily is Windows 8+), so there is nothing to re-point.
+#[cfg(target_vendor = "win7")]
+unsafe fn fix_msix_pin(_lnk: &[u16], _target: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_vendor = "win7"))]
 unsafe fn fix_msix_pin(lnk: &[u16], target: &str) -> Option<String> {
     use windows_sys::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
     if target.is_empty() || std::path::Path::new(target).exists() {
@@ -1358,7 +1372,9 @@ unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
 
 /// The AppUserModelID a shortcut carries (Store and web app pins), "" if none.
 unsafe fn lnk_aumid(lnk: &[u16]) -> String {
-    use windows::{core::GUID, Win32::{Foundation::PROPERTYKEY, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::IPropertyStore}};
+    use windows::{core::GUID, Win32::{Foundation::PROPERTYKEY, System::Com::StructuredStorage::PropVariantToStringAlloc, UI::Shell::PropertiesSystem::IPropertyStore}};
+    // ole32's CoTaskMemFree: the `windows` crate binds it to combase.dll, absent on Windows 7
+    use winrust_common::com::co_task_mem_free as CoTaskMemFree;
     (|| -> Option<String> {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
@@ -1375,7 +1391,9 @@ unsafe fn lnk_aumid(lnk: &[u16]) -> String {
 
 /// The AppUserModelID a window carries (Store apps, installed web apps), "" if none.
 unsafe fn win_aumid(h: HWND) -> String {
-    use windows::{core::GUID, Win32::{Foundation::{HWND as WHWND, PROPERTYKEY}, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}}};
+    use windows::{core::GUID, Win32::{Foundation::{HWND as WHWND, PROPERTYKEY}, System::Com::StructuredStorage::PropVariantToStringAlloc, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}}};
+    // ole32's CoTaskMemFree: the `windows` crate binds it to combase.dll, absent on Windows 7
+    use winrust_common::com::co_task_mem_free as CoTaskMemFree;
     (|| -> Option<String> {
         let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(h)).ok()?;
         let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 }; // PKEY_AppUserModel_ID
@@ -4321,6 +4339,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_vendor = "win7"))]
     fn stale_claude_pin_resolves_to_installed_version() {
         // real system check: skipped where the Claude package is not installed (CI)
         let old = r"c:\program files\windowsapps\claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\claude.exe";

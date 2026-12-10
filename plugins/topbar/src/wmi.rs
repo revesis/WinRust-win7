@@ -46,7 +46,7 @@ pub fn int(ns: &str, wql: &str, prop: &str) -> Option<i32> {
 /// One string property of the first object the query returns (None when it is NULL, e.g. no access).
 pub fn string(ns: &str, wql: &str, prop: &str) -> Option<String> {
     let mut v = get(&first(&connect(ns)?, wql)?, prop)?;
-    let r = unsafe { VariantToStringAlloc(&v).ok().map(|p| { let s = p.to_string().unwrap_or_default(); windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)); s }) };
+    let r = unsafe { VariantToStringAlloc(&v).ok().map(|p| { let s = p.to_string().unwrap_or_default(); winrust_common::com::co_task_mem_free(Some(p.0 as _)); s }) };
     unsafe { let _ = VariantClear(&mut v); }
     r.filter(|s| !s.is_empty())
 }
@@ -69,7 +69,7 @@ pub fn set_brightness(level: u8) -> bool {
         let mut path = get(&inst, "__PATH")?;
         let p = VariantToStringAlloc(&path).ok()?;
         let path_s = p.to_string().unwrap_or_default();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        winrust_common::com::co_task_mem_free(Some(p.0 as _));
         let _ = VariantClear(&mut path);
         let mut class = None;
         svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), Default::default(), None, Some(&mut class), None).ok()?;

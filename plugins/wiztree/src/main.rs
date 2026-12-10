@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
 };
 
 const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
@@ -235,7 +235,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         match msg {
             WM_CREATE => {
-                let dpi = GetDpiForSystem() as i32;
+                let dpi = winrust_common::dpi::system_dpi();
                 let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 0

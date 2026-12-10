@@ -215,6 +215,7 @@ pub fn radio() -> Option<(bool, bool)> {
 }
 
 /// Turns the Wi-Fi radio on or off, in a thread (the WinRT call waits). The window sees the change on its next refresh.
+#[cfg(not(target_vendor = "win7"))]
 pub fn set_radio(on: bool) {
     std::thread::spawn(move || {
         use windows::Devices::Radios::{Radio, RadioKind, RadioState};
@@ -222,6 +223,22 @@ pub fn set_radio(on: bool) {
         let Ok(radios) = Radio::GetRadiosAsync().and_then(|a| a.join()) else { return };
         for r in radios.into_iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)) {
             let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.join());
+        }
+    });
+}
+
+/// Windows 7: no WinRT radio manager, so the WLAN API switches the software radio itself (a hardware switch still wins).
+#[cfg(target_vendor = "win7")]
+pub fn set_radio(on: bool) {
+    std::thread::spawn(move || {
+        let Some((c, guids)) = open_all() else { return };
+        let mut st = WLAN_RADIO_STATE { dwNumberOfPhys: 1, ..Default::default() };
+        st.PhyRadioState[0].dwPhyIndex = 0;
+        st.PhyRadioState[0].dot11SoftwareRadioState = if on { dot11_radio_state_on } else { dot11_radio_state_off };
+        st.PhyRadioState[0].dot11HardwareRadioState = dot11_radio_state_on; // left to the adapter, ignored by the call
+        let size = std::mem::size_of::<WLAN_RADIO_STATE>() as u32;
+        for guid in guids {
+            unsafe { WlanSetInterface(c.0, &guid, wlan_intf_opcode_radio_state, size, &st as *const _ as _, null()) };
         }
     });
 }

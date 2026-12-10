@@ -71,3 +71,8 @@ path = "src/install/explorer/dword_snapshot.rs"
 [[test]]
 name = "explorer-service-state"
 path = "src/install/explorer/service_state.rs"
+
+# windows-core links CoCreateFreeThreadedMarshaler from combase.dll (Windows 8+); Windows 7's ole32.dll exports it.
+# The vendored copy is 0.62.2 with that one #[link] name changed.
+[patch.crates-io]
+windows-core = { path = "vendor/windows-core" }

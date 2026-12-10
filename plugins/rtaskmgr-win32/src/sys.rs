@@ -302,10 +302,18 @@ pub fn window_titles() -> HashMap<u32, String> {
 
 /// Режим эффективности: низкий приоритет + энергосбережение (EcoQoS). `on = false` возвращает обычный режим.
 pub fn set_efficiency(pid: u32, on: bool) -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetProcessInformation(h: HANDLE, class: i32, info: *const std::ffi::c_void, size: u32) -> i32;
-    }
+    // SetProcessInformation is Windows 8+: look it up at run time, Windows 7 only gets the low priority.
+    type SetInfo = unsafe extern "system" fn(HANDLE, i32, *const std::ffi::c_void, u32) -> i32;
+    static FN: std::sync::OnceLock<Option<SetInfo>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let dll: Vec<u16> = "kernel32.dll".encode_utf16().chain([0]).collect();
+        let lib = GetModuleHandleW(dll.as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        GetProcAddress(lib, c"SetProcessInformation".as_ptr() as *const u8).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, SetInfo>(f))
+    });
     #[repr(C)]
     struct Throttle {
         version: u32,
@@ -314,7 +322,7 @@ pub fn set_efficiency(pid: u32, on: bool) -> bool {
     }
     with_proc(pid, PROCESS_SET_INFORMATION, |h| unsafe {
         let t = Throttle { version: 1, control: 1 /*EXECUTION_SPEED*/, state: on as u32 };
-        let a = SetProcessInformation(h, 4 /*ProcessPowerThrottling*/, &t as *const _ as *const _, std::mem::size_of::<Throttle>() as u32) != 0;
+        let a = f.is_some_and(|f| f(h, 4 /*ProcessPowerThrottling*/, &t as *const _ as *const _, std::mem::size_of::<Throttle>() as u32) != 0);
         let b = SetPriorityClass(h, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) != 0;
         a || b
     })

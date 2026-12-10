@@ -5,10 +5,10 @@ use super::*;
 /// The system's own capture overlay (ms-screenclip:) does not come up without explorer as the shell. Returns the file name.
 /// `topbar --shot` does the same from a command line.
 pub(crate) unsafe fn screenshot() -> Option<String> {
-    let prev = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _); // real pixels of every monitor (#77)
+    let prev = winrust_common::dpi::set_thread_dpi_awareness(-4); // real pixels of every monitor (#77)
     let (x, y, w, h) = (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)); // virtual screen
     if w <= 0 || h <= 0 {
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
+        winrust_common::dpi::set_thread_dpi_awareness(prev);
         return None;
     }
     let (scr, mem) = (GetDC(null_mut()), CreateCompatibleDC(GetDC(null_mut())));
@@ -18,7 +18,7 @@ pub(crate) unsafe fn screenshot() -> Option<String> {
     SelectObject(mem, old);
     DeleteDC(mem);
     ReleaseDC(null_mut(), scr);
-    windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
+    winrust_common::dpi::set_thread_dpi_awareness(prev);
     save_bitmap(bmp)
 }
 

@@ -50,8 +50,21 @@ unsafe fn times(h: HANDLE) -> Option<(u64, u64)> {
 }
 
 fn throttle(h: HANDLE, on: bool) {
+    // ProcessPowerThrottling is Windows 10 1709+; the export does not exist on Windows 7, so it is looked up at run time.
+    type SetInfo = unsafe extern "system" fn(HANDLE, i32, *const core::ffi::c_void, u32) -> i32;
+    static FN: std::sync::OnceLock<Option<SetInfo>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let dll: Vec<u16> = "kernel32.dll".encode_utf16().chain([0]).collect();
+        let lib = GetModuleHandleW(dll.as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        GetProcAddress(lib, c"SetProcessInformation".as_ptr() as *const u8).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, SetInfo>(f))
+    });
+    let Some(f) = f else { return };
     let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 }, StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 } };
-    unsafe { SetProcessInformation(h, ProcessPowerThrottling, (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) };
+    unsafe { f(h, ProcessPowerThrottling, (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) };
 }
 
 fn processes() -> Vec<(u32, String)> {

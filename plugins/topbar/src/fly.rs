@@ -259,9 +259,10 @@ fn grouped(paths: &[String], first: Vec<usize>, open: &str) -> Vec<usize> {
 /// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
 pub fn apps_folder() -> Vec<(String, String)> {
     use windows::Win32::{
-        System::Com::CoTaskMemFree,
         UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING},
     };
+    // ole32's CoTaskMemFree: the `windows` crate binds it to combase.dll, absent on Windows 7
+    use winrust_common::com::co_task_mem_free as CoTaskMemFree;
     let mut out = vec![];
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // this runs on its own thread

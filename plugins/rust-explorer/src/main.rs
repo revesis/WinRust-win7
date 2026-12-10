@@ -1279,6 +1279,8 @@ mod wall {
 mod sh {
     use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf};
     use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::RegisterClipboardFormatW, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
+    // ole32's CoTaskMemFree: the `windows` crate binds it to combase.dll, absent on Windows 7
+    use winrust_common::com::co_task_mem_free as CoTaskMemFree;
 
     #[derive(Clone, Copy)]
     pub enum Op { Copy, Move, Delete }

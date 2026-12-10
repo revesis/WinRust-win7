@@ -30,11 +30,20 @@ unsafe extern "system" {
     fn CreateDXGIFactory1(riid: *const Guid, out: *mut *mut c_void) -> i32;
 }
 
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn D3DKMTOpenAdapterFromLuid(p: *mut OpenFromLuid) -> i32;
-    fn D3DKMTQueryAdapterInfo(p: *mut QueryInfo) -> i32;
-    fn D3DKMTCloseAdapter(p: *mut u32) -> i32;
+/// D3DKMTOpenAdapterFromLuid is Windows 8+ (LUID-based adapter lookup); Windows 7 only gets the DXGI part.
+type OpenFromLuidFn = unsafe extern "system" fn(*mut OpenFromLuid) -> i32;
+type QueryAdapterFn = unsafe extern "system" fn(*mut QueryInfo) -> i32;
+type CloseAdapterFn = unsafe extern "system" fn(*mut u32) -> i32;
+
+unsafe fn d3dkmt<T>(name: &[u8]) -> Option<T> {
+    unsafe {
+        let lib = LoadLibraryW(wide("gdi32.dll").as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(lib, name.as_ptr() as _);
+        (!f.is_null()).then(|| std::mem::transmute_copy(&f))
+    }
 }
 
 #[repr(C)]
@@ -93,16 +102,21 @@ fn directx_level(adapter: *mut c_void) -> String {
 /// Температура ядра GPU, °C — через D3DKMT_ADAPTER_PERFDATA (работает у NVIDIA, AMD и Intel, если драйвер её отдаёт).
 pub fn temperature(luid: (u32, i32)) -> Option<f32> {
     unsafe {
+        let (open_fn, query_fn, close_fn): (OpenFromLuidFn, QueryAdapterFn, CloseAdapterFn) = (
+            d3dkmt(b"D3DKMTOpenAdapterFromLuid\0")?,
+            d3dkmt(b"D3DKMTQueryAdapterInfo\0")?,
+            d3dkmt(b"D3DKMTCloseAdapter\0")?,
+        );
         let mut open = OpenFromLuid { low: luid.0, high: luid.1, handle: 0 };
-        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+        if open_fn(&mut open) != 0 {
             return None;
         }
         // D3DKMT_ADAPTER_PERFDATA: PhysicalAdapterIndex(4)+выравн.(4), 5×u64, затем FanRPM, Power, Temperature (в 0,1 °C), PowerStateOverride
         let mut perf = [0u8; 64];
         let mut q = QueryInfo { handle: open.handle, ty: 62 /*KMTQAITYPE_ADAPTERPERFDATA*/, data: perf.as_mut_ptr() as *mut c_void, size: perf.len() as u32 };
-        let ok = D3DKMTQueryAdapterInfo(&mut q) == 0;
+        let ok = query_fn(&mut q) == 0;
         let mut h = open.handle;
-        D3DKMTCloseAdapter(&mut h);
+        close_fn(&mut h);
         if !ok {
             return None;
         }
