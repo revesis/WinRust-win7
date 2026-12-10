@@ -48,7 +48,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Globalization::{GetDateFormatW, GetLocaleInfoW, GetTimeFormatW},
     Graphics::{
-        Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute},
+        Dwm::{DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute, DWM_BLURBEHIND, DWM_BB_BLURREGION, DWM_BB_ENABLE},
         Gdi::*,
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
@@ -579,7 +579,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_TIMER => {
             let (_, x, y) = TF_ANIM.get();
             let e = tf_progress(0);
-            let glass = if dock() { 0xF0u8 } else { 0xFF }; // the floating pill lets a little of the desktop through
+            let glass = if dock() { 0xD8u8 } else { 0xFF }; // the floating pill lets a little of the desktop through
             SetLayeredWindowAttributes(hwnd, 0, ((255.0 * e) * glass as f32 / 255.0) as u8, LWA_ALPHA);
             SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(hwnd, null(), 0);
@@ -1009,7 +1009,18 @@ unsafe fn place(hwnd: HWND) {
     // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
     let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
-    SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    let pill_rgn = if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() };
+    SetWindowRgn(hwnd, pill_rgn, 1);
+    // Windows 7 Aero: let DWM blur the desktop behind the pill instead of faking frosted glass with whole-window alpha
+    if dock() {
+        let mut comp = 0;
+        if DwmIsCompositionEnabled(&mut comp) == 0 && comp != 0 {
+            let rgn = if pill_rgn.is_null() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { pill_rgn };
+            let bb = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1, hRgnBlur: rgn, fTransitionOnMaximized: 0 };
+            DwmEnableBlurBehindWindow(hwnd, &bb);
+            if pill_rgn.is_null() { DeleteObject(rgn); }
+        }
+    }
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
