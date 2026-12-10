@@ -1,11 +1,12 @@
 // A folder pinned on the bar unfolds in a J.A.R.V.I.S.-style holographic FUI arc above it.
 // Click (or rest a drag on) the pin to unfold; click a file to open it, or click a folder node to drill down in-place.
-// Mouse wheel pages through folders with >11 items; right-click goes back one level or closes at root.
+// Mouse wheel continuously rotates the orbital track for folders with >11 items; right-click pulls back one level or closes.
 // Holding a drag over a pin or folder node spring-loads it, and dropping on a folder node moves the dragged files in.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
+    collections::HashMap,
     mem::{size_of, zeroed},
     os::windows::fs::MetadataExt,
     ptr::null_mut,
@@ -27,7 +28,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const PF_ARGB: i32 = 0x0026_200A;
 const PF_PARGB: i32 = 0x000E_200B;
-const PAGE_SIZE: usize = 11;
+const VISIBLE_SLOTS: usize = 11;
 const CLOSE_MS: u32 = 400;
 const ANIM_MS: u32 = 33;
 const UNFOLD_MS: f32 = 180.0;
@@ -49,6 +50,12 @@ const HOT_NONE: i32 = -1;
 const HOT_BACK: i32 = -2;
 const HOT_EXPLORER: i32 = -3;
 
+#[derive(Clone, Copy)]
+enum DepthAnim {
+    Expand,
+    PullBack,
+}
+
 #[derive(Clone)]
 struct Entry {
     path: String,
@@ -57,13 +64,12 @@ struct Entry {
     meta: String,
 }
 
-struct Item {
-    entry: Entry,
+struct CachedIcon {
     img: *mut GpImage,
     _pix: Box<[u32]>,
 }
 
-impl Drop for Item {
+impl Drop for CachedIcon {
     fn drop(&mut self) {
         if !self.img.is_null() {
             unsafe { GdipDisposeImage(self.img) };
@@ -91,7 +97,6 @@ struct Geo {
     card_rect: RECT,
     back_rect: RECT,
     explorer_rect: RECT,
-    label_rects: Vec<RECT>,
 }
 
 impl Default for Geo {
@@ -114,7 +119,6 @@ impl Default for Geo {
             card_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             back_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             explorer_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            label_rects: Vec::new(),
         }
     }
 }
@@ -126,10 +130,16 @@ struct FanState {
     root_folder: String,
     stack: Vec<String>,
     entries: Vec<Entry>,
-    page: usize,
-    items: Vec<Item>,
+    icons: HashMap<usize, CachedIcon>,
+    scroll_pos: f32,
+    scroll_target: f32,
+    edge_bounce: f32,
+    last_wheel_tick: u64,
+    wheel_burst: u32,
+    depth_anim: DepthAnim,
     geo: Geo,
     hot: i32,
+    last_mouse: Option<(i32, i32)>,
     open_tick: u64,
     anim_angle: f32,
 }
@@ -137,39 +147,6 @@ struct FanState {
 thread_local! {
     static FAN: RefCell<Option<FanState>> = const { RefCell::new(None) };
     static SPRING: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
-    static WHEEL_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
-}
-
-/// The panel never takes the focus (the bar must not steal it from the window the user was typing in), and Windows 7
-/// hands the wheel to the focused window only (#314-style): a low-level hook is the one way to scroll a panel that
-/// cannot be focused. It lives only while the fan is open, and swallows the turn so the bar does not read it as volume.
-unsafe extern "system" fn wheel_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if n >= 0 && w == WM_MOUSEWHEEL as usize {
-        let pt = (*(l as *const MSLLHOOKSTRUCT)).pt;
-        let hw = FAN.with_borrow(|f| f.as_ref().map(|s| s.hw)).filter(|h| !h.is_null());
-        if let Some(hw) = hw {
-            let mut r: RECT = zeroed();
-            GetWindowRect(hw, &mut r);
-            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
-                let delta = (((*(l as *const MSLLHOOKSTRUCT)).mouseData >> 16) as i16) as i32;
-                if delta != 0 {
-                    switch_page(if delta > 0 { -1 } else { 1 });
-                }
-                return 1;
-            }
-        }
-    }
-    CallNextHookEx(null_mut(), n, w, l)
-}
-
-unsafe fn wheel_watch(on: bool) {
-    let old = WHEEL_HOOK.replace(null_mut());
-    if !old.is_null() {
-        UnhookWindowsHookEx(old);
-    }
-    if on {
-        WHEEL_HOOK.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), GetModuleHandleW(std::ptr::null()), 0));
-    }
 }
 
 static CLASS: Once = Once::new();
@@ -193,7 +170,6 @@ pub fn toggle(cx: i32, folder: &str) {
 }
 
 pub fn close() {
-    unsafe { wheel_watch(false) };
     let hw = FAN.with_borrow_mut(|f| f.take().map(|s| s.hw));
     if let Some(hw) = hw {
         unsafe {
@@ -217,7 +193,7 @@ pub fn spring() {
         return;
     }
 
-    let mut cand: Option<(String, i32, i32, bool)> = None; // (folder, cx, base, is_root_pin)
+    let mut cand: Option<(String, i32, i32, bool)> = None;
     if p.x >= bar_rect.left && p.x < bar_rect.right && p.y >= bar_rect.top && p.y < bar_rect.bottom {
         let h = unsafe { crate::hit(bar, p.x - bar_rect.left, p.y - bar_rect.top) };
         if h >= 1 {
@@ -230,13 +206,11 @@ pub fn spring() {
             let s = f.as_ref()?;
             let mut wr: RECT = unsafe { zeroed() };
             unsafe { GetWindowRect(s.hw, &mut wr) };
-            let lx = p.x - wr.left;
-            let ly = p.y - wr.top;
-            let k = hit_at(&s.geo, lx, ly);
+            let k = hit_at_live(s, p.x - wr.left, p.y - wr.top);
             if k >= 0 {
-                let it = s.items.get(k as usize)?;
-                if it.entry.dir {
-                    return Some((it.entry.path.clone(), s.anchor_cx, s.anchor_y, false));
+                let e = s.entries.get(k as usize)?;
+                if e.dir {
+                    return Some((e.path.clone(), s.anchor_cx, s.anchor_y, false));
                 }
             }
             None
@@ -304,8 +278,9 @@ unsafe fn open_root(cx: i32, base: i32, folder: String) {
         return;
     }
 
-    let items = load_page_items(&entries, 0);
-    let geo = layout(cx, base, &items);
+    let mut icons = HashMap::new();
+    ensure_visible_icons(&entries, &mut icons, 0.0);
+    let geo = layout(cx, base, entries.len());
     let now = GetTickCount64();
 
     FAN.with_borrow_mut(|f| {
@@ -316,10 +291,16 @@ unsafe fn open_root(cx: i32, base: i32, folder: String) {
             root_folder: folder.clone(),
             stack: vec![folder],
             entries,
-            page: 0,
-            items,
+            icons,
+            scroll_pos: 0.0,
+            scroll_target: 0.0,
+            edge_bounce: 0.0,
+            last_wheel_tick: 0,
+            wheel_burst: 0,
+            depth_anim: DepthAnim::Expand,
             geo,
             hot: HOT_NONE,
+            last_mouse: None,
             open_tick: now,
             anim_angle: 0.0,
         });
@@ -329,7 +310,6 @@ unsafe fn open_root(cx: i32, base: i32, folder: String) {
     SetTimer(hw, 1, ANIM_MS, None);
     composite();
     ShowWindow(hw, SW_SHOWNOACTIVATE);
-    wheel_watch(true);
 }
 
 unsafe fn drill_into(folder: String) {
@@ -337,7 +317,8 @@ unsafe fn drill_into(folder: String) {
     if entries.is_empty() {
         return;
     }
-    let items = load_page_items(&entries, 0);
+    let mut icons = HashMap::new();
+    ensure_visible_icons(&entries, &mut icons, 0.0);
     let now = GetTickCount64();
     FAN.with_borrow_mut(|f| {
         let Some(s) = f.as_mut() else { return };
@@ -346,10 +327,14 @@ unsafe fn drill_into(folder: String) {
         }
         s.stack.push(folder);
         s.entries = entries;
-        s.page = 0;
-        s.items = items;
-        s.geo = layout(s.anchor_cx, s.anchor_y, &s.items);
-        s.hot = HOT_NONE;
+        s.icons = icons;
+        s.scroll_pos = 0.0;
+        s.scroll_target = 0.0;
+        s.edge_bounce = 0.0;
+        s.wheel_burst = 0;
+        s.depth_anim = DepthAnim::Expand;
+        s.geo = layout(s.anchor_cx, s.anchor_y, s.entries.len());
+        s.hot = s.last_mouse.map(|(mx, my)| hit_at_live(s, mx, my)).unwrap_or(HOT_NONE);
         s.open_tick = now;
     });
     composite();
@@ -369,36 +354,52 @@ unsafe fn go_back() {
         return;
     };
     let entries = read_entries(&folder);
-    let items = load_page_items(&entries, 0);
+    let mut icons = HashMap::new();
+    ensure_visible_icons(&entries, &mut icons, 0.0);
     let now = GetTickCount64();
     FAN.with_borrow_mut(|f| {
         let Some(s) = f.as_mut() else { return };
         s.entries = entries;
-        s.page = 0;
-        s.items = items;
-        s.geo = layout(s.anchor_cx, s.anchor_y, &s.items);
-        s.hot = HOT_NONE;
+        s.icons = icons;
+        s.scroll_pos = 0.0;
+        s.scroll_target = 0.0;
+        s.edge_bounce = 0.0;
+        s.wheel_burst = 0;
+        s.depth_anim = DepthAnim::PullBack;
+        s.geo = layout(s.anchor_cx, s.anchor_y, s.entries.len());
+        s.hot = s.last_mouse.map(|(mx, my)| hit_at_live(s, mx, my)).unwrap_or(HOT_NONE);
         s.open_tick = now;
     });
     composite();
 }
 
-unsafe fn switch_page(delta: i32) {
+unsafe fn handle_wheel(delta: i32) {
+    let now = GetTickCount64();
     let changed = FAN.with_borrow_mut(|f| {
         let Some(s) = f.as_mut() else { return false };
-        let pages = total_pages(s.entries.len());
-        if pages <= 1 {
+        let max_scroll = s.entries.len().saturating_sub(VISIBLE_SLOTS) as f32;
+        if max_scroll <= 0.0 {
             return false;
         }
-        let next = ((s.page as i32 + delta).rem_euclid(pages as i32)) as usize;
-        if next == s.page {
-            return false;
+        if now.saturating_sub(s.last_wheel_tick) < 150 {
+            s.wheel_burst = (s.wheel_burst + 1).min(4);
+        } else {
+            s.wheel_burst = 0;
         }
-        s.page = next;
-        s.items = load_page_items(&s.entries, next);
-        s.geo = layout(s.anchor_cx, s.anchor_y, &s.items);
-        s.hot = HOT_NONE;
-        s.open_tick = GetTickCount64();
+        s.last_wheel_tick = now;
+        let step = match s.wheel_burst {
+            0 => 1.0,
+            1 => 2.0,
+            _ => 3.0,
+        };
+        let dir = if delta > 0 { -1.0 } else { 1.0 };
+        let next = (s.scroll_target + dir * step).clamp(0.0, max_scroll);
+        if (next - s.scroll_target).abs() < 0.001 {
+            s.edge_bounce = (dir * 0.24).clamp(-0.28, 0.28);
+        } else {
+            s.scroll_target = next;
+        }
+        ensure_visible_icons(&s.entries, &mut s.icons, s.scroll_target);
         true
     });
     if changed {
@@ -406,12 +407,8 @@ unsafe fn switch_page(delta: i32) {
     }
 }
 
-fn total_pages(len: usize) -> usize {
-    len.max(1).div_ceil(PAGE_SIZE)
-}
-
-fn layout(cx: i32, base: i32, items: &[Item]) -> Geo {
-    let n = items.len();
+fn layout(cx: i32, base: i32, total_entries: usize) -> Geo {
+    let vis_n = total_entries.min(VISIBLE_SLOTS);
     let top = crate::at_top();
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
@@ -424,8 +421,8 @@ fn layout(cx: i32, base: i32, items: &[Item]) -> Geo {
     let hub_r = (r_node * 0.50).max(crate::sc(112) as f32);
     let node_r = crate::sc(23) as f32;
 
-    let step = if n > 1 { (160.0 / (n - 1) as f32).min(24.0) } else { 0.0 };
-    let half = step * (n.saturating_sub(1) as f32) / 2.0;
+    let step = if vis_n > 1 { (160.0 / (vis_n - 1) as f32).min(24.0) } else { 0.0 };
+    let half = step * (vis_n.saturating_sub(1) as f32) / 2.0;
 
     let card_w = crate::sc(290);
     let card_h = crate::sc(78);
@@ -459,27 +456,6 @@ fn layout(cx: i32, base: i32, items: &[Item]) -> Geo {
     let back_rect = RECT { left: back_left, top: btn_y, right: back_left + btn_w, bottom: btn_y + btn_h };
     let explorer_rect = RECT { left: exp_left, top: btn_y, right: exp_left + btn_w, bottom: btn_y + btn_h };
 
-    let mut label_rects = Vec::with_capacity(n);
-    let pill_h = crate::sc(22);
-    for (i, it) in items.iter().enumerate() {
-        let a = -half + step * i as f32;
-        let (lx, ly) = polar_xy(ox, oy, a, r_label, top);
-        let text_len = (it.entry.name.chars().count().min(16) + 3) as i32;
-        let pw = (text_len * crate::sc(7) + crate::sc(18)).clamp(crate::sc(90), pill_max);
-        let (pl, pt) = if a.abs() < 8.0 {
-            ((lx as i32 - pw / 2), (ly as i32 - pill_h / 2))
-        } else if a < 0.0 {
-            let hx = lx as i32 - crate::sc(14);
-            (hx - pw - crate::sc(2), ly as i32 - pill_h / 2)
-        } else {
-            let hx = lx as i32 + crate::sc(14);
-            (hx + crate::sc(2), ly as i32 - pill_h / 2)
-        };
-        let pl = pl.clamp(crate::sc(4), (w - pw - crate::sc(4)).max(crate::sc(4)));
-        let pt = pt.clamp(crate::sc(4), (h - pill_h - crate::sc(4)).max(crate::sc(4)));
-        label_rects.push(RECT { left: pl, top: pt, right: pl + pw, bottom: pt + pill_h });
-    }
-
     Geo {
         x,
         y,
@@ -498,8 +474,63 @@ fn layout(cx: i32, base: i32, items: &[Item]) -> Geo {
         card_rect,
         back_rect,
         explorer_rect,
-        label_rects,
     }
+}
+
+fn pill_rect_for(g: &Geo, entry: &Entry, a: f32) -> RECT {
+    let pill_max = crate::sc(176);
+    let pill_h = crate::sc(22);
+    let (lx, ly) = polar_xy(g.ox, g.oy, a, g.r_label, g.top);
+    let text_len = (entry.name.chars().count().min(16) + 3) as i32;
+    let pw = (text_len * crate::sc(7) + crate::sc(18)).clamp(crate::sc(90), pill_max);
+    let (pl, pt) = if a.abs() < 8.0 {
+        (lx as i32 - pw / 2, ly as i32 - pill_h / 2)
+    } else if a < 0.0 {
+        let hx = lx as i32 - crate::sc(14);
+        (hx - pw - crate::sc(2), ly as i32 - pill_h / 2)
+    } else {
+        let hx = lx as i32 + crate::sc(14);
+        (hx + crate::sc(2), ly as i32 - pill_h / 2)
+    };
+    let pl = pl.clamp(crate::sc(4), (g.w - pw - crate::sc(4)).max(crate::sc(4)));
+    let pt = pt.clamp(crate::sc(4), (g.h - pill_h - crate::sc(4)).max(crate::sc(4)));
+    RECT { left: pl, top: pt, right: pl + pw, bottom: pt + pill_h }
+}
+
+struct VisibleSlot {
+    idx: usize,
+    a: f32,
+    fade: f32,
+    pill: RECT,
+}
+
+fn visible_slots(g: &Geo, entries: &[Entry], eff_scroll: f32) -> Vec<VisibleSlot> {
+    let vis_n = entries.len().min(VISIBLE_SLOTS);
+    if vis_n == 0 {
+        return Vec::new();
+    }
+    let max_slot = (vis_n - 1) as f32;
+    let mut out = Vec::with_capacity(vis_n + 2);
+    for (i, entry) in entries.iter().enumerate() {
+        let slot = i as f32 - eff_scroll;
+        if slot < -0.95 || slot > max_slot + 0.95 {
+            continue;
+        }
+        let fade = if slot < 0.0 {
+            (1.0 + slot).clamp(0.0, 1.0)
+        } else if slot > max_slot {
+            (1.0 - (slot - max_slot)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if fade <= 0.04 {
+            continue;
+        }
+        let a = -g.half + g.step * slot;
+        let pill = pill_rect_for(g, entry, a);
+        out.push(VisibleSlot { idx: i, a, fade, pill });
+    }
+    out
 }
 
 unsafe fn ensure_class() {
@@ -519,27 +550,30 @@ fn in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-fn hit_at(g: &Geo, x: i32, y: i32) -> i32 {
+fn hit_at_live(s: &FanState, x: i32, y: i32) -> i32 {
+    let g = &s.geo;
     if in_rect(&g.back_rect, x, y) {
         return HOT_BACK;
     }
     if in_rect(&g.explorer_rect, x, y) {
         return HOT_EXPLORER;
     }
-    for (i, r) in g.label_rects.iter().enumerate() {
-        if in_rect(r, x, y) {
-            return i as i32;
+    let slots = visible_slots(g, &s.entries, s.scroll_pos + s.edge_bounce);
+    for sl in &slots {
+        if sl.fade >= 0.35 && in_rect(&sl.pill, x, y) {
+            return sl.idx as i32;
         }
     }
-    let n = g.label_rects.len();
-    for i in 0..n {
-        let a = -g.half + g.step * i as f32;
-        let (nx, ny) = polar_xy(g.ox, g.oy, a, g.r_node, g.top);
+    let hit_r = g.node_r + crate::sc(8) as f32;
+    for sl in &slots {
+        if sl.fade < 0.35 {
+            continue;
+        }
+        let (nx, ny) = polar_xy(g.ox, g.oy, sl.a, g.r_node, g.top);
         let dx = x as f32 - nx;
         let dy = y as f32 - ny;
-        let hit_r = g.node_r + crate::sc(8) as f32;
         if dx * dx + dy * dy <= hit_r * hit_r {
-            return i as i32;
+            return sl.idx as i32;
         }
     }
     HOT_NONE
@@ -559,7 +593,8 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             let (mx, my) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let changed = FAN.with_borrow_mut(|f| {
                 let Some(s) = f.as_mut() else { return false };
-                let h = hit_at(&s.geo, mx, my);
+                s.last_mouse = Some((mx, my));
+                let h = hit_at_live(s, mx, my);
                 if h != s.hot {
                     s.hot = h;
                     true
@@ -573,20 +608,41 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             0
         }
         WM_MOUSELEAVE => {
+            FAN.with_borrow_mut(|f| {
+                if let Some(s) = f.as_mut() {
+                    s.last_mouse = None;
+                }
+            });
             SetTimer(hw, 2, CLOSE_MS, None);
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) as i16) as i32;
             if delta != 0 {
-                switch_page(if delta > 0 { -1 } else { 1 });
+                handle_wheel(delta);
             }
             0
         }
         WM_TIMER if wp == 1 => {
             FAN.with_borrow_mut(|f| {
-                if let Some(s) = f.as_mut() {
-                    s.anim_angle = (s.anim_angle + 1.4) % 360.0;
+                let Some(s) = f.as_mut() else { return };
+                s.anim_angle = (s.anim_angle + 1.4) % 360.0;
+
+                let diff = s.scroll_target - s.scroll_pos;
+                if diff.abs() < 0.01 {
+                    s.scroll_pos = s.scroll_target;
+                } else {
+                    s.scroll_pos += diff * 0.28;
+                }
+                if s.edge_bounce.abs() < 0.005 {
+                    s.edge_bounce = 0.0;
+                } else {
+                    s.edge_bounce *= 0.72;
+                }
+
+                ensure_visible_icons(&s.entries, &mut s.icons, s.scroll_pos);
+                if let Some((mx, my)) = s.last_mouse {
+                    s.hot = hit_at_live(s, mx, my);
                 }
             });
             composite();
@@ -605,14 +661,14 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             let (mx, my) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let action = FAN.with_borrow(|f| {
                 let s = f.as_ref()?;
-                let h = hit_at(&s.geo, mx, my);
+                let h = hit_at_live(s, mx, my);
                 if h == HOT_BACK {
                     Some((HOT_BACK, String::new(), false))
                 } else if h == HOT_EXPLORER {
                     Some((HOT_EXPLORER, s.stack.last().cloned().unwrap_or_default(), false))
                 } else if h >= 0 {
-                    let it = s.items.get(h as usize)?;
-                    Some((h, it.entry.path.clone(), it.entry.dir))
+                    let e = s.entries.get(h as usize)?;
+                    Some((h, e.path.clone(), e.dir))
                 } else {
                     None
                 }
@@ -651,9 +707,9 @@ unsafe extern "system" fn fan_proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> 
             DragFinish(hd);
             let dest = FAN.with_borrow(|f| {
                 let s = f.as_ref()?;
-                let i = hit_at(&s.geo, pt.x, pt.y);
+                let i = hit_at_live(s, pt.x, pt.y);
                 if i >= 0 {
-                    s.items.get(i as usize).filter(|it| it.entry.dir).map(|it| it.entry.path.clone())
+                    s.entries.get(i as usize).filter(|e| e.dir).map(|e| e.path.clone())
                 } else {
                     None
                 }
@@ -740,17 +796,23 @@ unsafe fn read_entries(folder: &str) -> Vec<Entry> {
     v.into_iter().map(|(_, _, e)| e).collect()
 }
 
-unsafe fn load_page_items(entries: &[Entry], page: usize) -> Vec<Item> {
-    let start = page * PAGE_SIZE;
-    let end = (start + PAGE_SIZE).min(entries.len());
+unsafe fn ensure_visible_icons(entries: &[Entry], icons: &mut HashMap<usize, CachedIcon>, scroll_pos: f32) {
+    if entries.is_empty() {
+        return;
+    }
+    let start = (scroll_pos.floor() as isize - 1).max(0) as usize;
+    let end = ((scroll_pos.ceil() as usize) + VISIBLE_SLOTS + 1).min(entries.len());
+    let keep_lo = start.saturating_sub(6);
+    let keep_hi = (end + 6).min(entries.len());
+    icons.retain(|&idx, _| idx >= keep_lo && idx < keep_hi);
+
     let size = crate::sc(48).max(36);
-    entries[start..end]
-        .iter()
-        .map(|entry| {
-            let (img, pix) = load_icon(&entry.path, size);
-            Item { entry: entry.clone(), img, _pix: pix }
-        })
-        .collect()
+    for idx in start..end {
+        if !icons.contains_key(&idx) {
+            let (img, pix) = load_icon(&entries[idx].path, size);
+            icons.insert(idx, CachedIcon { img, _pix: pix });
+        }
+    }
 }
 
 unsafe fn load_icon(path: &str, size: i32) -> (*mut GpImage, Box<[u32]>) {
@@ -809,30 +871,53 @@ fn truncate_left(s: &str, max_chars: usize) -> String {
 
 unsafe fn composite() {
     let now = GetTickCount64();
-    let (hw, g, hot, anim, unfold, cur_folder, can_back, page, total_p, total_cnt, items_snap) = FAN.with_borrow(|f| {
-        let Some(s) = f.as_ref() else {
-            return (null_mut(), Geo::default(), HOT_NONE, 0.0, 1.0, String::new(), false, 0, 1, 0, Vec::new());
-        };
+    struct Snap {
+        hw: HWND,
+        g: Geo,
+        hot: i32,
+        anim: f32,
+        unfold: f32,
+        depth_anim: DepthAnim,
+        cur_folder: String,
+        can_back: bool,
+        scroll_pos: f32,
+        eff_scroll: f32,
+        slots: Vec<VisibleSlot>,
+        entries: Vec<Entry>,
+        imgs: Vec<(usize, *mut GpImage)>,
+    }
+
+    let snap = FAN.with_borrow(|f| {
+        let s = f.as_ref()?;
         let elapsed = now.saturating_sub(s.open_tick) as f32;
-        let p = ease_out_cubic((elapsed / UNFOLD_MS).min(1.0));
-        let snap: Vec<(Entry, *mut GpImage)> = s.items.iter().map(|it| (it.entry.clone(), it.img)).collect();
-        (
-            s.hw,
-            s.geo.clone(),
-            s.hot,
-            s.anim_angle,
-            p,
-            s.stack.last().cloned().unwrap_or_default(),
-            s.stack.len() > 1,
-            s.page,
-            total_pages(s.entries.len()),
-            s.entries.len(),
-            snap,
-        )
+        let unfold = ease_out_cubic((elapsed / UNFOLD_MS).min(1.0));
+        let eff_scroll = s.scroll_pos + s.edge_bounce;
+        let slots = visible_slots(&s.geo, &s.entries, eff_scroll);
+        let imgs: Vec<(usize, *mut GpImage)> = slots
+            .iter()
+            .filter_map(|sl| s.icons.get(&sl.idx).map(|ci| (sl.idx, ci.img)))
+            .collect();
+        Some(Snap {
+            hw: s.hw,
+            g: s.geo.clone(),
+            hot: s.hot,
+            anim: s.anim_angle,
+            unfold,
+            depth_anim: s.depth_anim,
+            cur_folder: s.stack.last().cloned().unwrap_or_default(),
+            can_back: s.stack.len() > 1,
+            scroll_pos: s.scroll_pos,
+            eff_scroll,
+            slots,
+            entries: s.entries.clone(),
+            imgs,
+        })
     });
 
+    let Some(sn) = snap else { return };
+    let g = &sn.g;
     let (w, h) = (g.w, g.h);
-    if hw.is_null() || w <= 0 || h <= 0 {
+    if sn.hw.is_null() || w <= 0 || h <= 0 {
         return;
     }
 
@@ -859,13 +944,18 @@ unsafe fn composite() {
     GdipSetInterpolationMode(gr, InterpolationModeHighQualityBilinear);
     GdipSetTextRenderingHint(gr, TextRenderingHintAntiAliasGridFit);
 
-    let r_node = g.r_node * (0.45 + 0.55 * unfold);
-    let r_outer = g.r_outer * (0.45 + 0.55 * unfold);
-    let alpha_u = (unfold * 255.0) as u32;
+    let r_scale = match sn.depth_anim {
+        DepthAnim::Expand => 0.48 + 0.52 * sn.unfold,
+        DepthAnim::PullBack => 1.16 - 0.16 * sn.unfold,
+    };
+    let r_node = g.r_node * r_scale;
+    let r_outer = g.r_outer * r_scale;
+    let alpha_u = (sn.unfold * 255.0) as u32;
 
-    // 1. Concentric Holographic Rings
-    draw_arc_poly(gr, g.ox, g.oy, r_outer + crate::sc(8) as f32, -88.0, 88.0, g.top, argb(0x40 * alpha_u / 255, BLUE), 1.2, Some((6.0, 7.0)), anim * 0.35);
-    draw_arc_poly(gr, g.ox, g.oy, r_outer - crate::sc(4) as f32, -88.0, 88.0, g.top, argb(0x70 * alpha_u / 255, CYAN), 1.5, Some((22.0, 8.0)), -anim * 0.25);
+    // 1. Concentric Holographic Rings (outer rings couple with orbital scroll)
+    let scroll_phase = sn.eff_scroll * 14.0;
+    draw_arc_poly(gr, g.ox, g.oy, r_outer + crate::sc(8) as f32, -88.0, 88.0, g.top, argb(0x40 * alpha_u / 255, BLUE), 1.2, Some((6.0, 7.0)), sn.anim * 0.35 + scroll_phase);
+    draw_arc_poly(gr, g.ox, g.oy, r_outer - crate::sc(4) as f32, -88.0, 88.0, g.top, argb(0x70 * alpha_u / 255, CYAN), 1.5, Some((22.0, 8.0)), -sn.anim * 0.25 + scroll_phase * 0.7);
 
     // Multi-pass glowing orbital track
     draw_arc_poly(gr, g.ox, g.oy, r_node, -86.0, 86.0, g.top, argb(0x22 * alpha_u / 255, CYAN), 6.0, None, 0.0);
@@ -889,87 +979,80 @@ unsafe fn composite() {
     }
 
     // 2. Conduit Beam from Taskbar Anchor to Hovered Node (or Apex)
-    let beam_a = if hot >= 0 && (hot as usize) < items_snap.len() {
-        -g.half + g.step * hot as f32
-    } else {
-        0.0
-    };
+    let beam_a = sn.slots.iter().find(|sl| sl.idx as i32 == sn.hot).map(|sl| sl.a).unwrap_or(0.0);
     let (bx, by) = polar_xy(g.ox, g.oy, beam_a, r_node, g.top);
     draw_line(gr, g.ox, g.oy, bx, by, argb(0x28 * alpha_u / 255, CYAN), 5.0);
     draw_line(gr, g.ox, g.oy, bx, by, argb(0x98 * alpha_u / 255, CYAN), 1.6);
     draw_circle(gr, g.ox, g.oy, crate::sc(5) as f32, argb(0x40, CYAN), argb(0xEE, CYAN), 1.4);
 
-    // Prepare GDI+ fonts
     let mono = FontPack::new("Consolas", crate::sc(11) as f32, true);
     let mono_sm = FontPack::new("Consolas", crate::sc(10) as f32, false);
     let title_f = FontPack::new("Segoe UI", crate::sc(16) as f32, true);
     let path_f = FontPack::new("Consolas", crate::sc(12) as f32, true);
 
-    // 3. Nodes & Outer Dark-Backed Chamfered Label Pills
-    for (i, (entry, img)) in items_snap.iter().enumerate() {
-        let idx_i = i as i32;
-        let is_hot = idx_i == hot;
-        let a = -g.half + g.step * i as f32;
-        let (nx, ny) = polar_xy(g.ox, g.oy, a, r_node, g.top);
-        let nr = if is_hot { g.node_r * 1.18 } else { g.node_r };
+    // 3. Orbital Nodes & Dark-Backed Chamfered Label Pills
+    for sl in &sn.slots {
+        let entry = &sn.entries[sl.idx];
+        let is_hot = sl.idx as i32 == sn.hot;
+        let fade_u = (sl.fade * alpha_u as f32) as u32;
+        let (nx, ny) = polar_xy(g.ox, g.oy, sl.a, r_node, g.top);
+        let nr = (if is_hot { g.node_r * 1.18 } else { g.node_r }) * (0.72 + 0.28 * sl.fade);
 
-        // Spoke from inner ring
-        let (sx1, sy1) = polar_xy(g.ox, g.oy, a, (r_node - crate::sc(36) as f32).max(g.hub_r), g.top);
-        let (sx2, sy2) = polar_xy(g.ox, g.oy, a, (r_node - nr - 3.0).max(g.hub_r), g.top);
-        draw_line(gr, sx1, sy1, sx2, sy2, argb(if is_hot { 0xD8 } else { 0x45 }, if is_hot { ORANGE } else { CYAN }), if is_hot { 1.5 } else { 1.0 });
+        let (sx1, sy1) = polar_xy(g.ox, g.oy, sl.a, (r_node - crate::sc(36) as f32).max(g.hub_r), g.top);
+        let (sx2, sy2) = polar_xy(g.ox, g.oy, sl.a, (r_node - nr - 3.0).max(g.hub_r), g.top);
+        draw_line(gr, sx1, sy1, sx2, sy2, argb(if is_hot { 0xD8 } else { 0x45 } * fade_u / 255, if is_hot { ORANGE } else { CYAN }), if is_hot { 1.5 } else { 1.0 });
 
-        if is_hot {
-            // Rotating Orange Dashed Target Lock Reticle
-            draw_arc_poly(gr, nx, ny, nr + crate::sc(7) as f32, 0.0, 360.0, false, argb(0xEB, ORANGE), 1.8, Some((10.0, 6.0)), anim * 1.6);
-            draw_circle(gr, nx, ny, nr, argb(0xF0, NODE_GLASS), argb(0xFF, CYAN), 2.0);
+        if is_hot && sl.fade >= 0.4 {
+            draw_arc_poly(gr, nx, ny, nr + crate::sc(7) as f32, 0.0, 360.0, false, argb(0xEB * fade_u / 255, ORANGE), 1.8, Some((10.0, 6.0)), sn.anim * 1.6);
+            draw_circle(gr, nx, ny, nr, argb(0xF0 * fade_u / 255, NODE_GLASS), argb(0xFF * fade_u / 255, CYAN), 2.0);
         } else {
-            draw_circle(gr, nx, ny, nr, argb(0xEB, NODE_GLASS), argb(0xB8, CYAN), 1.3);
+            draw_circle(gr, nx, ny, nr, argb(0xEB * fade_u / 255, NODE_GLASS), argb(0xB8 * fade_u / 255, CYAN), 1.3);
         }
 
-        // Icon
-        let is = nr * 1.24;
-        if !img.is_null() {
-            GdipDrawImageRect(gr, *img, nx - is * 0.5, ny - is * 0.5, is, is);
-        }
-
-        // Leader line + Dark-backed chamfered pill
-        if let Some(pr) = g.label_rects.get(i) {
-            let (ox1, oy1) = polar_xy(g.ox, g.oy, a, r_node + nr + 3.0, g.top);
-            let (lx, ly) = polar_xy(g.ox, g.oy, a, g.r_label, g.top);
-            let edge_x = if a.abs() < 8.0 {
-                (pr.left + pr.right) as f32 * 0.5
-            } else if a < 0.0 {
-                pr.right as f32
-            } else {
-                pr.left as f32
-            };
-            let edge_y = (pr.top + pr.bottom) as f32 * 0.5;
-            let lc = argb(if is_hot { 0xEE } else { 0xA8 }, if is_hot { ORANGE } else { CYAN });
-            draw_line(gr, ox1, oy1, lx, ly, lc, 1.1);
-            draw_line(gr, lx, ly, edge_x, edge_y, lc, 1.1);
-
-            let pw = (pr.right - pr.left) as f32;
-            let ph = (pr.bottom - pr.top) as f32;
-            if let Some(p) = chamfer_path(pr.left as f32, pr.top as f32, pw, ph, crate::sc(5) as f32) {
-                fill(gr, p, argb(if is_hot { 0xF5 } else { 0xE6 }, NODE_GLASS));
-                stroke(gr, p, argb(if is_hot { 0xFF } else { 0x90 }, if is_hot { ORANGE } else { CYAN }), if is_hot { 1.5 } else { 1.0 });
-                GdipDeletePath(p);
+        if sl.fade >= 0.28 {
+            if let Some((_, img)) = sn.imgs.iter().find(|(idx, _)| *idx == sl.idx) {
+                if !img.is_null() {
+                    let is = nr * 1.24;
+                    GdipDrawImageRect(gr, *img, nx - is * 0.5, ny - is * 0.5, is, is);
+                }
             }
-            let global_num = page * PAGE_SIZE + i + 1;
-            let label = format!("{global_num:02} {}", entry.name.to_uppercase());
-            draw_text(
-                gr,
-                &label,
-                &mono,
-                pr.left as f32 + 4.0,
-                pr.top as f32,
-                pw - 8.0,
-                ph,
-                argb(0xFF, if is_hot { ORANGE } else { WHITE }),
-                1,
-                true,
-            );
         }
+
+        let pr = &sl.pill;
+        let (ox1, oy1) = polar_xy(g.ox, g.oy, sl.a, r_node + nr + 3.0, g.top);
+        let (lx, ly) = polar_xy(g.ox, g.oy, sl.a, g.r_label, g.top);
+        let edge_x = if sl.a.abs() < 8.0 {
+            (pr.left + pr.right) as f32 * 0.5
+        } else if sl.a < 0.0 {
+            pr.right as f32
+        } else {
+            pr.left as f32
+        };
+        let edge_y = (pr.top + pr.bottom) as f32 * 0.5;
+        let lc = argb(if is_hot { 0xEE } else { 0xA8 } * fade_u / 255, if is_hot { ORANGE } else { CYAN });
+        draw_line(gr, ox1, oy1, lx, ly, lc, 1.1);
+        draw_line(gr, lx, ly, edge_x, edge_y, lc, 1.1);
+
+        let pw = (pr.right - pr.left) as f32;
+        let ph = (pr.bottom - pr.top) as f32;
+        if let Some(p) = chamfer_path(pr.left as f32, pr.top as f32, pw, ph, crate::sc(5) as f32) {
+            fill(gr, p, argb(if is_hot { 0xF5 } else { 0xE6 } * fade_u / 255, NODE_GLASS));
+            stroke(gr, p, argb(if is_hot { 0xFF } else { 0x90 } * fade_u / 255, if is_hot { ORANGE } else { CYAN }), if is_hot { 1.5 } else { 1.0 });
+            GdipDeletePath(p);
+        }
+        let label = format!("{:02} {}", sl.idx + 1, entry.name.to_uppercase());
+        draw_text(
+            gr,
+            &label,
+            &mono,
+            pr.left as f32 + 4.0,
+            pr.top as f32,
+            pw - 8.0,
+            ph,
+            argb(fade_u, if is_hot { ORANGE } else { WHITE }),
+            1,
+            true,
+        );
     }
 
     // 4. Fixed Top TARGET LOCKED Telemetry Card
@@ -985,61 +1068,72 @@ unsafe fn composite() {
 
     let tx = cr.left as f32 + crate::sc(18) as f32;
     let tw = cw - crate::sc(26) as f32;
-    if hot >= 0 && (hot as usize) < items_snap.len() {
-        let (entry, _) = &items_snap[hot as usize];
-        let global_num = page * PAGE_SIZE + hot as usize + 1;
-        let head = format!("TARGET LOCKED // {global_num:02}");
+    if sn.hot >= 0 && (sn.hot as usize) < sn.entries.len() {
+        let entry = &sn.entries[sn.hot as usize];
+        let head = format!("TARGET LOCKED // {:02}", sn.hot + 1);
         let hint = if entry.dir { "L-CLICK DRILL IN  ·  R-CLICK BACK" } else { "L-CLICK OPEN  ·  R-CLICK BACK" };
         draw_text(gr, &head, &mono_sm, tx, cr.top as f32 + crate::sc(7) as f32, tw, crate::sc(16) as f32, argb(0xFF, ORANGE), 0, true);
         draw_text(gr, &entry.name, &title_f, tx, cr.top as f32 + crate::sc(22) as f32, tw, crate::sc(26) as f32, argb(0xFF, WHITE), 0, true);
         draw_text(gr, &format!("{}  ·  {}", entry.meta, hint), &mono_sm, tx, cr.top as f32 + crate::sc(52) as f32, tw, crate::sc(18) as f32, argb(0xEE, ICE_TEXT), 0, true);
     } else {
-        let folder_name = std::path::Path::new(&cur_folder).file_name().and_then(|s| s.to_str()).unwrap_or(&cur_folder);
+        let folder_name = std::path::Path::new(&sn.cur_folder).file_name().and_then(|s| s.to_str()).unwrap_or(&sn.cur_folder);
         draw_text(gr, "HOLO-ARC // READY", &mono_sm, tx, cr.top as f32 + crate::sc(7) as f32, tw, crate::sc(16) as f32, argb(0xFF, CYAN), 0, true);
         draw_text(gr, folder_name, &title_f, tx, cr.top as f32 + crate::sc(22) as f32, tw, crate::sc(26) as f32, argb(0xFF, WHITE), 0, true);
-        draw_text(gr, &format!("{total_cnt} ITEMS  ·  HOVER NODE TO LOCK"), &mono_sm, tx, cr.top as f32 + crate::sc(52) as f32, tw, crate::sc(18) as f32, argb(0xDD, ICE_TEXT), 0, true);
+        draw_text(gr, &format!("{} ITEMS  ·  HOVER NODE TO LOCK", sn.entries.len()), &mono_sm, tx, cr.top as f32 + crate::sc(52) as f32, tw, crate::sc(18) as f32, argb(0xDD, ICE_TEXT), 0, true);
     }
 
-    // 5. Central Semicircular Holographic Hub
+    // 5. Central Semicircular Holographic Hub + Arc Scrollbar
     draw_hub_arc(gr, g.ox, g.oy, g.hub_r, g.top, argb(0xEB, DARK_GLASS), argb(0xD0, CYAN));
+    let total_cnt = sn.entries.len();
+    if total_cnt > VISIBLE_SLOTS {
+        let sb_r = g.hub_r - crate::sc(8) as f32;
+        draw_arc_poly(gr, g.ox, g.oy, sb_r, -66.0, 66.0, g.top, argb(0x38, CYAN), 2.5, None, 0.0);
+        let t0 = (sn.scroll_pos / total_cnt as f32).clamp(0.0, 1.0);
+        let t1 = ((sn.scroll_pos + VISIBLE_SLOTS as f32) / total_cnt as f32).clamp(0.0, 1.0);
+        let a0 = -66.0 + 132.0 * t0;
+        let a1 = -66.0 + 132.0 * t1;
+        draw_arc_poly(gr, g.ox, g.oy, sb_r, a0, a1, g.top, argb(0xEE, CYAN), 3.4, None, 0.0);
+    }
+
     let hub_w = g.hub_r * 1.75;
     let hub_x = g.ox - hub_w * 0.5;
-    let dir_y = if g.top { g.oy + crate::sc(12) as f32 } else { g.oy - crate::sc(102) as f32 };
-    let path_y = if g.top { g.oy + crate::sc(30) as f32 } else { g.oy - crate::sc(82) as f32 };
+    let dir_y = if g.top { g.oy + crate::sc(14) as f32 } else { g.oy - crate::sc(102) as f32 };
+    let path_y = if g.top { g.oy + crate::sc(32) as f32 } else { g.oy - crate::sc(82) as f32 };
     let hint_y = if g.top { g.oy + crate::sc(92) as f32 } else { g.oy - crate::sc(24) as f32 };
 
-    let badge = if total_p > 1 {
-        format!("ACTIVE DIR  ·  PAGE {}/{}", page + 1, total_p)
+    let badge = if total_cnt > VISIBLE_SLOTS {
+        let first = (sn.scroll_pos.round() as usize + 1).min(total_cnt);
+        let last = (first + VISIBLE_SLOTS - 1).min(total_cnt);
+        format!("ACTIVE DIR  ·  {first:02}-{last:02} / {total_cnt}")
     } else {
         format!("ACTIVE DIR  ·  {total_cnt} ITEMS")
     };
     draw_text(gr, &badge, &mono_sm, hub_x, dir_y, hub_w, crate::sc(16) as f32, argb(0xFF, CYAN), 1, true);
-    draw_text(gr, &truncate_left(&cur_folder, 28), &path_f, hub_x, path_y, hub_w, crate::sc(22) as f32, argb(0xFF, WHITE), 1, true);
+    draw_text(gr, &truncate_left(&sn.cur_folder, 28), &path_f, hub_x, path_y, hub_w, crate::sc(22) as f32, argb(0xFF, WHITE), 1, true);
 
-    // Clickable [◀ BACK] and [EXPLORER] buttons
     let br = &g.back_rect;
     let bw = (br.right - br.left) as f32;
     let bh = (br.bottom - br.top) as f32;
     if let Some(p) = chamfer_path(br.left as f32, br.top as f32, bw, bh, crate::sc(5) as f32) {
-        let on = hot == HOT_BACK;
+        let on = sn.hot == HOT_BACK;
         fill(gr, p, argb(if on { 0xFA } else { 0xEC }, BTN_GLASS));
-        stroke(gr, p, argb(if can_back { if on { 0xFF } else { 0xB8 } } else { 0x45 }, if on { ORANGE } else { CYAN }), 1.2);
+        stroke(gr, p, argb(if sn.can_back { if on { 0xFF } else { 0xB8 } } else { 0x45 }, if on { ORANGE } else { CYAN }), 1.2);
         GdipDeletePath(p);
     }
-    draw_text(gr, "< BACK", &mono_sm, br.left as f32, br.top as f32, bw, bh, argb(if can_back { 0xFF } else { 0x60 }, WHITE), 1, true);
+    draw_text(gr, "< BACK", &mono_sm, br.left as f32, br.top as f32, bw, bh, argb(if sn.can_back { 0xFF } else { 0x60 }, WHITE), 1, true);
 
     let er = &g.explorer_rect;
     let ew = (er.right - er.left) as f32;
     let eh = (er.bottom - er.top) as f32;
     if let Some(p) = chamfer_path(er.left as f32, er.top as f32, ew, eh, crate::sc(5) as f32) {
-        let on = hot == HOT_EXPLORER;
+        let on = sn.hot == HOT_EXPLORER;
         fill(gr, p, argb(if on { 0xFA } else { 0xEC }, BTN_GLASS));
         stroke(gr, p, argb(if on { 0xFF } else { 0xB8 }, if on { ORANGE } else { CYAN }), 1.2);
         GdipDeletePath(p);
     }
     draw_text(gr, "EXPLORER", &mono_sm, er.left as f32, er.top as f32, ew, eh, argb(0xFF, CYAN), 1, true);
 
-    draw_text(gr, "[WHEEL] PAGE   [R-CLICK] BACK", &mono_sm, hub_x, hint_y, hub_w, crate::sc(16) as f32, argb(0xB8, ICE_TEXT), 1, true);
+    draw_text(gr, "[WHEEL] ROTATE   [R-CLICK] BACK", &mono_sm, hub_x, hint_y, hub_w, crate::sc(16) as f32, argb(0xB8, ICE_TEXT), 1, true);
 
     GdipDeleteGraphics(gr);
     GdipDisposeImage(bmp as *mut GpImage);
@@ -1054,7 +1148,7 @@ unsafe fn composite() {
     let size = SIZE { cx: w, cy: h };
     let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    UpdateLayeredWindow(hw, sdc, &dst, &size, mdc, &src, 0, &blend, ULW_ALPHA);
+    UpdateLayeredWindow(sn.hw, sdc, &dst, &size, mdc, &src, 0, &blend, ULW_ALPHA);
     SelectObject(mdc, old);
     DeleteDC(mdc);
     ReleaseDC(null_mut(), sdc);
@@ -1104,10 +1198,10 @@ unsafe fn draw_text(gr: *mut GpGraphics, text: &str, fp: &FontPack, x: f32, y: f
         return;
     }
     GdipSetStringFormatAlign(fmt, align);
-    GdipSetStringFormatLineAlign(fmt, 1); // StringAlignmentCenter
-    GdipSetStringFormatFlags(fmt, 0x0000_1000); // StringFormatFlagsNoWrap
+    GdipSetStringFormatLineAlign(fmt, 1);
+    GdipSetStringFormatFlags(fmt, 0x0000_1000);
     if ellipsis {
-        GdipSetStringFormatTrimming(fmt, 3); // StringTrimmingEllipsisCharacter
+        GdipSetStringFormatTrimming(fmt, 3);
     }
     if let Some(b) = brush(color) {
         let wt: Vec<u16> = text.encode_utf16().collect();
