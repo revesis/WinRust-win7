@@ -106,7 +106,9 @@ fn dock_gap() -> i32 {
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
     if dock() {
-        let w = (cx * 3 / 5).max(sc(720)).min(cx);
+        // a stable width: place() runs while buttons are still arriving, so sizing from the live count would
+        // leave the pill too narrow for the tray. layout() centres the actual content inside it.
+        let w = sc(920).min(cx);
         ((cx - w) / 2, w)
     } else {
         (0, cx)
@@ -330,7 +332,23 @@ fn icon_sc(v: i32) -> i32 {
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if dock() {
+        sc(64 + d) // the macOS-style pill: 48px icons in a 64px bar (0.75)
+    } else if vert() {
+        sc(60 + d)
+    } else {
+        sc(BAR_H + d)
+    }
+}
+
+/// Magnification of an app icon in the floating Dock: the hovered one grows to 1.55x, its immediate neighbours
+/// about 1.16x, and further icons are left alone. Slots and hit targets stay put; only the drawing grows.
+fn dock_mag(i: i32, hot: i32) -> f32 {
+    if !dock() || hot < 0 {
+        return 1.0;
+    }
+    let d = (i - hot) as f32;
+    1.0 + 0.55 * (-d * d / 0.81).exp()
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
@@ -515,7 +533,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let drag = FDRAG.take();
             ReleaseCapture();
             if let Some(d) = drag {
-                let (mut x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 let mut p = POINT { x, y };
                 ClientToScreen(hwnd, &mut p);
                 let bar = BAR.load(Relaxed) as HWND;
@@ -561,7 +579,8 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_TIMER => {
             let (_, x, y) = TF_ANIM.get();
             let e = tf_progress(0);
-            SetLayeredWindowAttributes(hwnd, 0, (255.0 * e) as u8, LWA_ALPHA);
+            let glass = if dock() { 0xF0u8 } else { 0xFF }; // the floating pill lets a little of the desktop through
+            SetLayeredWindowAttributes(hwnd, 0, ((255.0 * e) * glass as f32 / 255.0) as u8, LWA_ALPHA);
             SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(hwnd, null(), 0);
             if e >= 1.0 {
@@ -1250,7 +1269,7 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
-    icon_sc(24)
+    if dock() { sc(48) } else { icon_sc(24) }
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
@@ -2025,21 +2044,31 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
 
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
-    let clock = (w - sc(6) - clock_w(), w - sc(6));
-    let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
-    let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
-    let wid = (sys.0 - widgets::width(), sys.0);
-    let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
-    let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
     let sl = i18n::style::start_left();
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
+    // the tray, clock, power and widgets all live at the right end of the bar (or right after the buttons in the dock)
+    let right_w = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32 + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32;
+    let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3];
+    let bw_cap = if dock() { sc(58) } else { sc(44 + d) };
+    let bw = if dock() {
+        // fit the buttons and the whole tray into the pill, shrinking the slots only when it runs out of room
+        (((w - sc(28) - right_w - sc(12)) / total_n.max(1)) - gap).clamp(sc(34), bw_cap)
+    } else {
+        let margin = right_w + sc(8);
+        (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), bw_cap)
+    };
+    let group_w = group_n * (bw + gap) - gap;
+    let margin = if dock() {
+        ((w - group_w - sc(12) - right_w) / 2).max(sc(10))
+    } else {
+        right_w + sc(8)
+    };
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
-    let right_limit = w - margin - (group_n * (bw + gap) - gap);
-    let centered = (w - (group_n * (bw + gap) - gap)) / 2;
+    let right_limit = w - margin - group_w;
+    let centered = (w - group_w) / 2;
     let (start_left_x, gear_x) = if sl {
         let sx = sc(GEAR_X.0);
         (sx, sx + bw + gap)
@@ -2047,8 +2076,15 @@ fn layout(w: i32) -> Layout {
         (0, sc(GEAR_X.0))
     };
     let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
+    let x0 = if dock() { margin } else { if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min) }; // clear of the gear (and Start if pinned left)
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
+    // in the dock the tray follows the last button; on the full bar it hugs the screen edge
+    let ww = if dock() { x0 + group_w + sc(12) + right_w } else { w };
+    let clock = (ww - sc(6) - clock_w(), ww - sc(6));
+    let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
+    let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+    let wid = (sys.0 - widgets::width(), sys.0);
+    let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
 }
 
@@ -2878,9 +2914,12 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let mag = dock_mag(i as i32, hot);
+            let isz = (icon_px() as f32 * mag * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                // the Dock magnifies upward from a fixed foot; the normal bar keeps the old centred drawing
+                let iy = if dock() { bot - sc(6) - isz } else { mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32 };
+                DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
