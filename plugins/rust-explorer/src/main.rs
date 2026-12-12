@@ -105,7 +105,7 @@ fn saved_place() -> Option<(bool, RECT)> {
 fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
     use winrust_common::style::{Side, Style};
     if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
-    if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
+    if side == Side::Top {
         (b.bottom.max(0), 0)
     } else if side == Side::Bottom {
         (0, (sh - b.top).max(0))
@@ -884,7 +884,7 @@ fn nav(h: HWND, back: bool) {
     }
 }
 
-fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+fn w(s: &str) -> Vec<u16> { winrust_common::iconfont::wide(s) } // translated icons: see winrust_common::iconfont
 
 fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
 
@@ -2830,10 +2830,10 @@ mod tests {
         use winrust_common::style::{Side, Style};
         let top = super::RECT { left: 0, top: 0, right: 1920, bottom: 34 };
         let bottom = super::RECT { left: 0, top: 1046, right: 1920, bottom: 1080 };
-        assert_eq!(super::bar_strips(Side::Top, Style::Normal, false, top, 1080), (34, 0));
-        assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, false, bottom, 1080), (0, 34));
-        assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, false, top, 1080), (34, 0));
-        assert_eq!(super::bar_strips(Side::Top, Style::Normal, true, top, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Top, Style::Dock, false, top, 1080), (34, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Dock, false, bottom, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Dock, true, bottom, 1080), (0, 0));
+        assert_eq!(super::bar_strips(Side::Top, Style::Dock, true, top, 1080), (0, 0));
     }
 
     #[test]

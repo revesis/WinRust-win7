@@ -4,6 +4,38 @@ use super::*;
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
+/// TOPBAR_KEYLOG=1 makes the hook write every key it sees to %TEMP%\topbar-keys.log: the keys a shortcut takes
+/// (and the switcher state behind that decision) are otherwise invisible, which is exactly what is needed when a
+/// program reports that a key "does not work".
+fn keylog_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TOPBAR_KEYLOG").is_some())
+}
+
+unsafe fn keylog(k: &KBDLLHOOKSTRUCT, down: bool, owner: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("TEMP").map(std::path::PathBuf::from) else { return };
+    let path = dir.join("topbar-keys.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path); // a long session must not grow it without end
+    }
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    let line = format!(
+        "vk={:04x} {} flags={:03x} switcher={} shown={} alt={} ctrl={} shift={} owner={owner}\n",
+        k.vkCode,
+        if down { "down" } else { "up" },
+        k.flags & 0xFF,
+        u8::from(SWITCHING.load(Relaxed)),
+        u8::from(SW_SHOWN.load(Relaxed)),
+        u8::from(held(VK_MENU)),
+        u8::from(held(VK_CONTROL)),
+        u8::from(held(VK_SHIFT)),
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
     system & !seen
@@ -71,6 +103,9 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
+            if keylog_on() {
+                keylog(&k, down0, ""); // unsafe: the hook runs inside the unsafe extern fn
+            }
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
@@ -179,6 +214,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // The switcher owns the arrows, Enter and Delete - but only while its window is really on screen. A flag
+            // left set (a message lost, a window rebuilt) must never make Enter dead in every other program.
+            if SWITCHING.load(Relaxed) && !SW_SHOWN.load(Relaxed) {
+                SWITCHING.store(false, Relaxed);
+            }
             if SWITCHING.load(Relaxed) {
                 if k.vkCode == VK_ESCAPE as u32 && down {
                     SWITCHING.store(false, Relaxed);
@@ -210,8 +250,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
                 if down {
-                    WIN_ALONE.store(true, Relaxed);
-                } else if WIN_ALONE.swap(false, Relaxed) {
+                    // A modifier held *before* the Win press is not a key down the hook still sees: Ctrl+Win (or Alt/Win,
+                    // Shift+Win) arrives as "Ctrl down, Win down, Win up" and used to open Start on that release.
+                    let chord = held(VK_CONTROL) || held(VK_MENU) || held(VK_SHIFT);
+                    WIN_ALONE.store(!chord, Relaxed);
+                } else if WIN_ALONE.swap(false, Relaxed) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                     // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
                     // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
                     // Start on top of ours. Swallow the real release and hand the shell an E8 and then a synthetic Win-up:

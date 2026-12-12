@@ -102,7 +102,9 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     let (pt, pb) = (top + sc(4), bot - sc(4));
     for s in &t {
         let w = text_size(dc, f_small, s).0 + 2 * sc(PAD);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        // on the glass dock a widget is a frosted chip, not a dark slab
+        let chip = if dock() { glass_boost(0.5) } else { mix(pal().bg, pal().hover, 0.8) };
+        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, chip, sc(8));
         SelectObject(dc, f_small);
         text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
         x += w + sc(GAP);

@@ -157,7 +157,7 @@ fn layout_log_path() -> Option<&'static std::ffi::OsString> {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+    winrust_common::iconfont::wide(s) // icon codepoints translated where the bundled icon font is in use
 }
 
 fn page_buttons(p: Page) -> Vec<(Btn, &'static str, char)> {

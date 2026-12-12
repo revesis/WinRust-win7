@@ -18,13 +18,14 @@ use std::{
 #[macro_use]
 extern crate winrust_common;
 use winrust_common as i18n;
-use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+use winrust_common::style::{card, on_accent, pal, rgb, style, ui_face};
 mod clip;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
 mod quick;
 mod tray;
+mod unread; // an app's unread state, read from its own window (WeChat paints its count itself)
 mod status;
 mod run;
 mod shot;
@@ -48,12 +49,15 @@ use windows_sys::Win32::{
     Foundation::*,
     Globalization::{GetDateFormatW, GetLocaleInfoW, GetTimeFormatW},
     Graphics::{
-        Dwm::{DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute, DWM_BLURBEHIND, DWM_BB_BLURREGION, DWM_BB_ENABLE},
+        Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::*,
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
             GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, PixelOffsetModeHalf, SmoothingModeAntiAlias,
             GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
+            GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateStringFormat, GdipDrawString, GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteStringFormat,
+            GdipSetPageUnit, GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GpFont, GpFontFamily, GpStringFormat, RectF,
+            StringAlignmentCenter, TextRenderingHintAntiAlias,
         },
     },
     NetworkManagement::WiFi::*,
@@ -70,17 +74,17 @@ use windows_sys::Win32::{
 fn rr(v: i32) -> i32 {
     if style().square() { 0 } else { sc(v) }
 }
-/// The bar sits at the top of the screen (by position setting or tiling theme).
+/// The bar sits at the top of the screen (by position setting).
 fn at_top() -> bool {
-    !vert() && (i18n::style::side() == i18n::style::Side::Top || style() == Style::Tiling)
+    !vert() && i18n::style::side() == i18n::style::Side::Top
 }
 /// The bar stands on the left or right edge of the screen (its "width" is bar_h(), it spans the screen height).
 fn vert() -> bool {
     matches!(i18n::style::side(), i18n::style::Side::Left | i18n::style::Side::Right)
 }
 /// The floating dock (a pill in the middle of the bottom edge).
-fn dock() -> bool {
-    style() == Style::Dock && i18n::style::side() == i18n::style::Side::Bottom
+pub(crate) fn dock() -> bool {
+    i18n::style::side() == i18n::style::Side::Bottom
 }
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
@@ -106,9 +110,9 @@ fn dock_gap() -> i32 {
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
     if dock() {
-        // a stable width: place() runs while buttons are still arriving, so sizing from the live count would
-        // leave the pill too narrow for the tray. layout() centres the actual content inside it.
-        let w = sc(920).min(cx);
+        // the whole screen: the pointer's lens swells the pill outward, and a fixed-width window would clip the glass
+        // (and the Start orb) at its edges. Clicks outside the capsule still pass through (WM_NCHITTEST).
+        let w = cx;
         ((cx - w) / 2, w)
     } else {
         (0, cx)
@@ -116,7 +120,11 @@ unsafe fn bar_x_w() -> (i32, i32) {
 }
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 unsafe fn bar_y() -> i32 {
-    if at_top() { -bar_off() } else { bar_top() + bar_off() }
+    if at_top() {
+        -bar_off()
+    } else {
+        bar_top() - (win_h() - bar_h()) + bar_off() // the dock's pill stays at bar_top(), its window reaches higher
+    }
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
@@ -131,20 +139,16 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const BAR_H: i32 = 40;
 // hit-test results. Buttons (Start, pins, windows) are >= 0 in left-to-right order; tray apps are TAPP + index.
 const NONE: i32 = -1;
-const SEARCH: i32 = -10;
-const TASKVIEW: i32 = -14; // Task View button (virtual desktops), right of search (#83)
 const CLOCK: i32 = -4;
 const LANG: i32 = -6;
 const WIFI_I: i32 = -7;
 const VOL_I: i32 = -8;
 const BAT_I: i32 = -9;
 const TAPP: i32 = -1000;
+const AURA: i32 = TAPP + 300;
+const LENS_KEY: i32 = TAPP + 400; // the lens's fade-in/out state, off every other hover key's range // hover keys of the tray icons' unread light: the slot's own glow uses TAPP + i
 const SHOWDESK: i32 = -13; // the thin strip right of the clock: show desktop (#87)
-const GEAR: i32 = -12; // the gear at the left end: the bar's settings window
-const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (sc() is applied where used)
-const POW_R: i32 = -15; // Restart button next to the clock (#173)
-const POW_S: i32 = -16; // Shut down button
-const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
+const KEYB: i32 = -17; // touch keyboard button, in the pill next to the clock (#195)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
 const SYS_LANG: i32 = 42; // the language label's slot
@@ -161,6 +165,7 @@ const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pres
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
 const ALT_UP: u32 = WM_APP + 12; // posted by the keyboard hook: Alt released while switching (wp 1 = Esc: cancel)
 static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open (the hook thread reads it)
+static SW_SHOWN: AtomicBool = AtomicBool::new(false); // ...and its window really on screen (only then does the hook own the keys)
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static DESK_HIDE: AtomicBool = AtomicBool::new(false); // the desktop in front and the pointer away from the bar for 2 s
 static WIN_ALONE: AtomicBool = AtomicBool::new(false);
@@ -201,6 +206,7 @@ struct TIcon {
     hidden: bool,
     tip: String,
     key: String, // owner exe file name, lower-case: what the "keep on the bar" choice is stored under
+    alert: bool, // something unread (probed, see unread.rs): the icon gets the soft light instead of a badge
 }
 const WM_COPYDATA: u32 = 0x4A;
 #[repr(C)]
@@ -217,16 +223,11 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion }
-pub(crate) const OPTS: [(Opt, &str); 17] = [
-    (Opt::NoSearch, "topbar-no-search.txt"),
-    (Opt::NoTaskView, "topbar-no-taskview.txt"),
-    (Opt::NoGear, "topbar-no-gear.txt"),
-    (Opt::StartFirst, "topbar-start-first.txt"),
+pub(crate) enum Opt { Keyboard, BigAltTab, HideDelay, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion }
+pub(crate) const OPTS: [(Opt, &str); 12] = [
     (Opt::Keyboard, "topbar-keyboard.txt"),
     (Opt::BigAltTab, "topbar-big-alttab.txt"),
     (Opt::HideDelay, "topbar-hide-delay.txt"),
-    (Opt::SearchPill, "topbar-search-pill.txt"),
     (Opt::FontPct, "topbar-font-percent.txt"),
     (Opt::NoToasts, "topbar-no-toasts.txt"),
     (Opt::CpuWidget, "topbar-widget-cpu.txt"),
@@ -237,9 +238,9 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 17]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 12]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 17] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 12] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -297,6 +298,7 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
+    static ICON_RECTS: RefCell<Vec<(RECT, i32)>> = const { RefCell::new(Vec::new()) }; // where the Dock drew each icon, and its button
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
     static BAR_T: Cell<u64> = const { Cell::new(0) };
@@ -315,13 +317,17 @@ thread_local! {
     static SH_MSG: Cell<u32> = const { Cell::new(0) }; // "SHELLHOOK": window events for the shell (we are the shell hook window without explorer)
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
+    static AURAS: RefCell<Vec<(i32, i32, f32, f32)>> = const { RefCell::new(Vec::new()) };
+    static LENS_C: Cell<i32> = const { Cell::new(0) }; // the dock's lens: where it was last seen (its fade-out centre) // unread light of the tray icons: centre x / y, radius, strength (bar coords)
     static APP_FG: Cell<HWND> = const { Cell::new(null_mut()) }; // last foreground window that is not ours: the language button acts on it
     static LANG_TRY: Cell<(u32, usize, usize)> = const { Cell::new((0, 0, 0)) }; // (thread, layout before, layout asked for) of the last switch, checked by timer 7
     static BAR_WORK: Cell<(i32, i32, i32, i32)> = const { Cell::new((-1, -1, -1, -1)) }; // last work area reserved by place()
 }
 
+/// A `...W` buffer: icon codepoints are translated to the bundled font where that is the one in use (see
+/// `winrust_common::iconfont`).
 fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+    winrust_common::iconfont::wide(s)
 }
 fn sc(v: i32) -> i32 {
     (v as f32 * SCALE.get()) as i32
@@ -329,6 +335,10 @@ fn sc(v: i32) -> i32 {
 /// Taskbar symbols use the chosen size; slots and hit targets stay unchanged.
 fn icon_sc(v: i32) -> i32 {
     sc((v as f32 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1)
+}
+/// The bar window's height: the dock's window is taller than its pill, so a magnified icon can rise above the glass.
+fn win_h() -> i32 {
+    if dock() { bar_h() + dock_lift() } else { bar_h() }
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
@@ -341,19 +351,276 @@ fn bar_h() -> i32 {
     }
 }
 
-/// Magnification of an app icon in the floating Dock: the hovered one grows to 1.55x, its immediate neighbours
-/// about 1.16x, and further icons are left alone. Slots and hit targets stay put; only the drawing grows.
-fn dock_mag(i: i32, hot: i32) -> f32 {
-    if !dock() || hot < 0 {
-        return 1.0;
-    }
-    let d = (i - hot) as f32;
-    1.0 + 0.55 * (-d * d / 0.81).exp()
+/// Extra window height above the dock's pill: a magnified icon rises above it, as on a Mac (the pill itself keeps
+/// `bar_h()`; nothing reserves this strip, so maximized windows are unaffected). As tall as the biggest icon needs.
+fn dock_lift() -> i32 {
+    // the lens swells the whole pill upward from its floor: room for the tallest thing it can lift
+    ((bar_h() - sc(6)) as f32 * DOCK_GROW) as i32 + sc(12)
 }
+/// How much the dock's lens magnifies at its middle (1 + this) and how wide the lens is, in slots.
+const DOCK_GROW: f32 = 0.65;
+
+/// The dock's lens: an abstract one, as on the Mac — it only decides how far an element is from the pointer and how
+/// much it swells. Every element (app icon, Start orb, tray icon, the volume glyph, the clock's text) is scaled as a
+/// whole and pushed outward; nothing is stretched, sheared, bent or half-magnified, and the pill's own height and
+/// edges never change.
+struct Lens {
+    c: f32,    // the pointer, along the bar
+    r: f32,    // half the lens's reach
+    a: f32, // how much it magnifies at its middle
+    k: f32, // how much of that spread actually happens (1, or less when the row would leave the screen)
+}
+
+/// The lens the dock is drawn through right now, or None when the pointer is not over the dock.
+fn lens_now() -> Option<Lens> {
+    if !dock() {
+        return None;
+    }
+    // `TOPBAR_LENS_AT=x`: hold the lens at a fixed spot, for trying the dock out without a mouse
+    let fixed: Option<i32> = match std::env::var("TOPBAR_LENS_AT").ok().as_deref() {
+        // `TOPBAR_LENS_AT=file` follows %TEMP%\lens-at.txt, so the spot can be moved without a restart
+        Some("file") => std::fs::read_to_string(std::env::temp_dir().join("lens-at.txt")).ok().and_then(|v| v.trim().parse().ok()),
+        Some(v) => v.parse().ok(),
+        None => None,
+    };
+    let sw = unsafe { if vert() { GetSystemMetrics(SM_CYSCREEN) } else { GetSystemMetrics(SM_CXSCREEN) } };
+    let (cur, ramp) = match fixed {
+        Some(x) => (x, 1.0),
+        None => unsafe {
+            let cur = dock_cursor();
+            let cx = cur.unwrap_or(LENS_C.get());
+            // The bar's window now spans the whole screen width so the pill can grow without being clipped. That is not
+            // where the lens lives: it starts only when the pointer is on the pill — on the glass itself, or on an icon
+            // that has already risen out of it. Otherwise the Start orb swelled while the mouse was still on its way.
+            let mut p: POINT = zeroed();
+            GetCursorPos(&mut p);
+            let mut wr: RECT = zeroed();
+            GetWindowRect(BAR.load(Relaxed) as HWND, &mut wr);
+            let lift = dock_lift();
+            let glass_h = (win_h() - lift).max(1) as f32;
+            let py = p.y - wr.top;
+            let (pl, pr) = pill_span_rest(sw);
+            let on_glass = capsule_cover(cx as f32, (py - lift) as f32, pl as f32, pr as f32, glass_h) > 0.5;
+            let on_icon = ICON_RECTS.with_borrow(|v| v.iter().any(|&(r, _)| cx >= r.left && cx < r.right && py >= r.top && py < r.bottom));
+            // The lens is not switched on and off: it grows in and out over the same 130/180 ms glide the hover uses, so
+            // sliding into the pill from the side does not snap the icons to their magnified sizes.
+            let t = hv(LENS_KEY, cur.is_some() && (on_glass || on_icon));
+            if t <= 0.02 {
+                return None;
+            }
+            let c = cur.unwrap_or(LENS_C.get());
+            LENS_C.set(c);
+            BUSY.set(true); // a frame every 16 ms while the lens is on: the pointer's position is read afresh each one
+            (c, t)
+        },
+    };
+    let l = layout(sw);
+    // 2.6 slots: the element under the pointer plus two on either side, as the mac's lens does
+    let mut lens = Lens { c: cur as f32, r: (l.bw + l.gap) as f32 * 2.6, a: DOCK_GROW * ramp, k: 1.0 };
+    // the row may not spread off the screen (the clock sits at its very end): squeeze the push when it would
+    let n = primary_n().max(1) as i32;
+    let (first, last) = ((l.btn_pos(0) + l.bw / 2) as f32, (l.btn_pos(n - 1) + l.bw / 2) as f32);
+    let (lo, hi) = (l.bw as f32 / 2.0 + sc(6) as f32, sw as f32 - sc(6) as f32);
+    let mut k = 1.0f32;
+    let d0 = lens.c - lens.dst_of(first);
+    if d0 > 0.0 {
+        k = k.min((lens.c - lo) / d0);
+    }
+    let d1 = lens.dst_of(last) - lens.c;
+    if d1 > 0.0 {
+        k = k.min((hi - lens.c) / d1);
+    }
+    lens.k = k.clamp(0.0, 1.0);
+    Some(lens)
+}
+
+/// How much an element whose middle sits at `x` swells: the whole element, one factor, never a stretched piece.
+fn lens_scale(lens: Option<&Lens>, x: i32) -> f32 {
+    lens.map_or(1.0, |l| l.m(x as f32))
+}
+
+/// Where that element is drawn: pushed outward from the pointer exactly as far as the lens says.
+fn lens_at(lens: Option<&Lens>, x: i32) -> i32 {
+    lens.map_or(x, |l| l.dst_of(x as f32).round() as i32)
+}
+
+/// A cell through the lens: as wide and as far out as its icon, so a highlight is never left behind at the old size.
+/// Only the width follows the lens — the pill's own height never changes.
+fn lens_cell(lens: Option<&Lens>, r: RECT) -> RECT {
+    let Some(l) = lens else { return r };
+    let cx = (r.left + r.right) / 2;
+    let s = l.m(cx as f32);
+    let dx = lens_place(lens, cx, r.right - r.left) - cx;
+    let hw = ((r.right - r.left) as f32 * s * 0.5) as i32;
+    RECT { left: cx - hw + dx, top: r.top, right: cx + hw + dx, bottom: r.bottom }
+}
+
+/// Where an element `width` wide is drawn: the lens's push plus the room its own swelling needs, so two swollen
+/// neighbours (CHS and the speaker, say) move apart instead of growing into each other.
+fn lens_place(lens: Option<&Lens>, x: i32, width: i32) -> i32 {
+    let Some(l) = lens else { return x };
+    let s = l.m(x as f32);
+    let push = l.dst_of(x as f32).round() as i32 + ((width as f32) * (s - 1.0) * 0.5).round() as i32 * if (x as f32) >= l.c { 1 } else { -1 };
+    push
+}
+
+/// Text and glyphs are re-rendered at the lens's scale through the world transform: the outlines are scaled, so a
+/// magnified label stays crisp (a stretched bitmap would not).
+unsafe fn lens_begin(dc: HDC, lens: Option<&Lens>, rect: RECT) -> bool {
+    let x = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let s = lens_scale(lens, x);
+    // sub-pixel: text and glyphs move smoothly, not in one-pixel steps (the icons are drawn at whole pixels anyway)
+    let mut push = lens.map_or(0.0, |l| {
+        let c = x as f32;
+        let own = (rect.right - rect.left) as f32 * (s - 1.0) * 0.5 * if c >= l.c { 1.0 } else { -1.0 };
+        l.dst_of(c) - c + own
+    });
+    if s > 1.0 {
+        // keep the swollen element inside the screen: at the display's edge no label may end up cut in half either
+        let half = (rect.right - rect.left) as f32 * 0.5 * s;
+        let mid = x as f32 + push;
+        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
+        if mid - half < 0.0 {
+            push += half - mid;
+        } else if mid + half > sw {
+            push -= mid + half - sw;
+        }
+    }
+    if (s - 1.0).abs() < 0.01 && push == 0.0 {
+        return false;
+    }
+    if SetGraphicsMode(dc, GM_ADVANCED) == 0 {
+        return false;
+    }
+    let xf = XFORM { eM11: s, eM12: 0.0, eM21: 0.0, eM22: s, eDx: x as f32 * (1.0 - s) + push, eDy: cy as f32 * (1.0 - s) };
+    SetWorldTransform(dc, &xf);
+    true
+}
+
+/// Text through GDI+ instead of GDI. GDI hints glyphs to the pixel grid, so a label grown by the dock's lens snapped from
+/// one hinted size to the next; GDI+ scales the outlines without hinting, and the label grows smoothly instead.
+unsafe fn gp_text(dc: HDC, s: &str, r: RECT, c: u32, face: &str, px: f32, bold: bool) {
+    if s.is_empty() || r.right <= r.left || px < 1.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetPageUnit(g, UnitPixel);
+    GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+    let name = wide(face);
+    let mut fam: *mut GpFontFamily = null_mut();
+    if GdipCreateFontFamilyFromName(name.as_ptr(), null_mut(), &mut fam) != 0 || fam.is_null() {
+        GdipDeleteGraphics(g);
+        return;
+    }
+    let mut f: *mut GpFont = null_mut();
+    if GdipCreateFont(fam, px, if bold { 1 } else { 0 }, UnitPixel, &mut f) != 0 || f.is_null() {
+        GdipDeleteFontFamily(fam);
+        GdipDeleteGraphics(g);
+        return;
+    }
+    let mut fmt: *mut GpStringFormat = null_mut();
+    GdipCreateStringFormat(0, 0, &mut fmt);
+    GdipSetStringFormatAlign(fmt, StringAlignmentCenter);
+    GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
+    let mut br: *mut GpSolidFill = null_mut();
+    // the bar's colours are COLORREF (0x00BBGGRR); GDI+ wants ARGB
+    GdipCreateSolidFill(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), &mut br);
+    let ws = wide(s);
+    let lr = RectF { X: r.left as f32, Y: r.top as f32, Width: (r.right - r.left) as f32, Height: (r.bottom - r.top) as f32 };
+    GdipDrawString(g, ws.as_ptr(), -1, f, &lr, fmt, br as *mut GpBrush);
+    GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeleteStringFormat(fmt);
+    GdipDeleteFont(f);
+    GdipDeleteFontFamily(fam);
+    GdipDeleteGraphics(g);
+}
+
+unsafe fn lens_end(dc: HDC) {
+    SetGraphicsMode(dc, GM_COMPATIBLE); // also resets the world transform
+}
+
+impl Lens {
+    /// Magnification of the glass at `src`: 1 + a in the middle of the lens, exactly 1 at its rim (a cosine window, so
+    /// the bulge covers the icon under the pointer and two on each side, and nothing beyond them).
+    fn m(&self, src: f32) -> f32 {
+        let t = ((src - self.c).abs() / self.r.max(1.0)).min(1.0);
+        1.0 + self.a * (0.5 + 0.5 * (std::f32::consts::PI * t).cos())
+    }
+
+    /// How far `src` is drawn from the lens's middle (its image under the lens).
+    fn dst_of(&self, src: f32) -> f32 {
+        let n = 48;
+        let (a, b) = if src >= self.c { (self.c, src) } else { (src, self.c) };
+        let step = (b - a) / n as f32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            sum += self.m(a + (i as f32 + 0.5) * step);
+        }
+        let integral = sum * step * self.k;
+        if src >= self.c { self.c + integral } else { self.c - integral }
+    }
+
+    /// Which source column is drawn at `dst`: the inverse of `dst_of`, by bisection (monotonic).
+    fn src_of(&self, dst: f32) -> f32 {
+        let (mut lo, mut hi) = (self.c - 8.0 * self.r, self.c + 8.0 * self.r);
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            if self.dst_of(mid) < dst {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+}
+
+/// Where the pointer is along the bar (window coordinates), as long as it is over the dock's window.
+///
+/// It asks the cursor rather than HOT: a tooltip or a live preview opens above the bar and takes the hover away, and the
+/// icons must not snap back to rest under the pointer while the preview of what is under it is up.
+unsafe fn dock_cursor() -> Option<i32> {
+    let mut p = POINT { x: 0, y: 0 };
+    let mut wr: RECT = zeroed();
+    if GetCursorPos(&mut p) == 0 || GetWindowRect(BAR.load(Relaxed) as HWND, &mut wr) == 0 {
+        return None;
+    }
+    if p.y < wr.top || p.y >= wr.bottom || p.x < wr.left || p.x >= wr.right {
+        return None; // the pointer left the dock altogether
+    }
+    Some(p.x - wr.left)
+}
+
+/// A metric of the bar's right side (the tray, the system icons, the clock). The floating dock is twice as tall as a
+/// plain strip and has 48 px app icons next to it, so at a plain strip's sizes the whole right half looks lost there.
+fn rs(v: i32) -> i32 {
+    sc(if dock() { v * 3 / 2 } else { v })
+}
+
+/// The slot a tray icon takes along the bar, and the size it is drawn at.
+fn tray_pitch() -> i32 {
+    rs(24)
+}
+fn tray_icon() -> i32 {
+    if dock() { sc(20) } else { icon_sc(16) }
+}
+
+/// The wifi slot's width: a wired connection has no icon of its own, so its slot goes away instead of leaving a hole.
+fn wifi_w() -> i32 {
+    match net() {
+        Link::Cable => 0,
+        _ => rs(SYS_WIFI),
+    }
+}
+
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
 fn sys_w() -> i32 {
-    sc(SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    rs(SYS_LANG + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 }) + wifi_w()
 }
 /// Width and height of `s` in the font `f` of `dc`.
 unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
@@ -439,6 +706,33 @@ struct TrayDrag {
     moved: bool,
 }
 thread_local! { static FDRAG: RefCell<Option<TrayDrag>> = const { RefCell::new(None) }; }
+
+// The mirror gesture on the bar itself: a tray icon kept on the bar, held down and dragged onto the chevron (or the
+// open overflow panel) goes back into the panel. A plain click still goes to the app on release.
+thread_local! { static BDRAG: RefCell<Option<TrayDrag>> = const { RefCell::new(None) }; }
+
+/// The tray icon of a bar hit (`TAPP` + slot, 1 = the first kept icon): its click tuple and the exe key it is kept under.
+fn tray_at(h: i32) -> Option<((HWND, u32, u32, u32), String)> {
+    let slot = h - TAPP;
+    if !(1..100).contains(&slot) {
+        return None;
+    }
+    bar_idx().get((slot - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))))
+}
+
+/// Whether a point of the bar is over the open overflow panel: dropping a tray icon there hides it too, so the gesture
+/// does not have to end on the chevron's narrow slot.
+unsafe fn over_fly(hwnd: HWND, x: i32, y: i32) -> bool {
+    let f = TRAYFLY.get();
+    if f.is_null() || IsWindowVisible(f) == 0 {
+        return false;
+    }
+    let mut p = POINT { x, y };
+    ClientToScreen(hwnd, &mut p);
+    let mut r: RECT = zeroed();
+    GetWindowRect(f, &mut r);
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
 
 unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let cell_at = |lp: LPARAM| -> i32 {
@@ -579,8 +873,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_TIMER => {
             let (_, x, y) = TF_ANIM.get();
             let e = tf_progress(0);
-            let glass = if dock() { 0xD8u8 } else { 0xFF }; // the floating pill lets a little of the desktop through
-            SetLayeredWindowAttributes(hwnd, 0, ((255.0 * e) * glass as f32 / 255.0) as u8, LWA_ALPHA);
+            SetLayeredWindowAttributes(hwnd, 0, (255.0 * e) as u8, LWA_ALPHA);
             SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(hwnd, null(), 0);
             if e >= 1.0 {
@@ -623,14 +916,9 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 /// Tooltip text of a bar element ("" = none).
 unsafe fn tip_text(h: i32) -> String {
     match h {
-        SEARCH => "Search".into(),
-        TASKVIEW => t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas").into(),
-        POW_R => t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启").into(),
-        POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").into(),
         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘").into(),
         0 => "Start".into(),
         TAPP => "Hidden icons".into(),
-        GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置").into(),
         SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面").into(),
         CLOCK => {
             let mut t: SYSTEMTIME = zeroed();
@@ -701,7 +989,8 @@ unsafe fn show_tip(s: String, cx: i32) {
         return;
     }
     let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4));
-    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let clear = if dock() { dock_lift() } else { 0 }; // above the pill, clear of a magnified icon
+    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) - clear }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(tw, null(), 1);
 }
 
@@ -781,6 +1070,7 @@ unsafe fn alt_tab(back: bool) {
         SW.with_borrow_mut(|(v, i)| *i = if back { (*i + v.len() - 1) % v.len() } else { (*i + 1) % v.len() });
     }
     InvalidateRect(sw, null(), 0);
+    SW_SHOWN.store(SW.with_borrow(|(v, _)| !v.is_empty()), Relaxed); // sw_layout showed it
 }
 
 /// Sizes the switcher for its windows (centered on its monitor) and puts the live previews on the cards.
@@ -824,6 +1114,10 @@ unsafe fn alt_close() {
 
 /// Alt released: switch to the selected window (restored if minimized). Esc: just close.
 unsafe fn alt_done(cancel: bool) {
+    // Nothing is on screen any more, so the hook must stop owning the arrows, Enter and Delete: the switcher's keys
+    // go straight back to the program in front (a flag left set here would cost the user Enter everywhere).
+    SWITCHING.store(false, Relaxed);
+    SW_SHOWN.store(false, Relaxed);
     ShowWindow(SWWND.get(), SW_HIDE);
     KillTimer(SWWND.get(), SW_CLIP_TIMER);
     SW_CARDS.with_borrow_mut(|(r, ids)| {
@@ -969,7 +1263,10 @@ unsafe fn hide_taskbar_if_shown() {
 
 /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
 unsafe fn place(hwnd: HWND) {
-    apply_opacity(hwnd);
+    // place() runs before BAR is stored, so the guard in apply_opacity cannot recognise the main bar yet
+    if !dock() {
+        apply_opacity(hwnd);
+    }
     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
@@ -1005,30 +1302,25 @@ unsafe fn place(hwnd: HWND) {
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
-    // the dock has rounded corners, the other styles are a plain strip. DWM smooths them; a window region is a 1-bit mask
-    // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
+    // DWM's rounded corners are Windows 10's; on Windows 7 the pill's outline is the per-pixel alpha paint() writes.
     let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
-    let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
-    let pill_rgn = if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() };
-    SetWindowRgn(hwnd, pill_rgn, 1);
-    // Windows 7 Aero: let DWM blur the desktop behind the pill instead of faking frosted glass with whole-window alpha
-    if dock() {
-        let mut comp = 0;
-        if DwmIsCompositionEnabled(&mut comp) == 0 && comp != 0 {
-            let rgn = if pill_rgn.is_null() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { pill_rgn };
-            let bb = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1, hRgnBlur: rgn, fTransitionOnMaximized: 0 };
-            DwmEnableBlurBehindWindow(hwnd, &bb);
-            if pill_rgn.is_null() { DeleteObject(rgn); }
-        }
-    }
+    let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4); // Windows 10 rounds too; harmless if it does
+    // the dock's capsule outline comes from the per-pixel alpha paint() writes (a window region is a 1-bit mask and left a
+    // staircase, #349); WM_NCHITTEST lets clicks through the transparent ends. DWM's own rounding is only for Windows 10.
+    SetWindowRgn(hwnd, null_mut(), 1);
+    // No Aero blur behind the dock. DWM blurs only under a window that is transparent by colour key, and the dock cannot
+    // be: its icons, text and highlights need per-pixel alpha, so UpdateLayeredWindow would stop taking effect. What the
+    // call did leave behind was its tint, in a region that went stale the moment the pill moved with the clock — a visible
+    // seam across the glass. paint() frosts the desktop itself instead.
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
         // SWP_NOZORDER: the bar is topmost from its creation on. Raising it again here (this runs on every display change, which
         // a game switching into fullscreen causes) put it over the game and knocked that out of fullscreen, in a loop.
-        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, bar_h(), SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y(), w, win_h(), SWP_NOACTIVATE | SWP_NOZORDER);
     }
     InvalidateRect(hwnd, null(), 0);
+    shadow_follow(hwnd);
     second::sync();
 }
 
@@ -1796,6 +2088,25 @@ fn refresh_status() {
         if n % 3 == 0 {
             read_wifi();
         }
+        // WeChat keeps its unread count to itself (unread.rs): its tray icon carries no signal at all, so the icon's
+        // light follows the probe instead. Every other app is free to blink its icon; that one only glows.
+        let wc = unread::alert();
+        let changed = TAPPS.with_borrow_mut(|t| {
+            let mut changed = false;
+            for x in t.iter_mut().filter(|x| x.key == "wechat.exe") {
+                if x.alert != wc {
+                    x.alert = wc;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                InvalidateRect(bar, null(), 0);
+            }
+        }
     }
     unsafe {
         // icons of apps that died without NIM_DELETE
@@ -1815,44 +2126,15 @@ fn refresh_status() {
 
 // ---------- layout / hit-testing ----------
 
-// ---------- Restart and Shut down on the bar (#173): one pill between the system group and the clock ----------
+// ---------- the touch keyboard (#195): one small pill between the system group and the clock ----------
 
-fn power_off_marker() -> PathBuf {
-    appdata_file("topbar-no-power.txt")
+/// The buttons of the pill; none when the touch keyboard is switched off, and the pill takes no room then.
+fn pill_keys() -> &'static [i32] {
+    if opt(Opt::Keyboard) != 0 { &[KEYB] } else { &[] }
 }
 
-/// The buttons of the pill; none when switched off in the bar's settings (#208), and the pill takes no room then.
-fn power_keys() -> &'static [i32] {
-    match (opt(Opt::Keyboard) != 0, power_shown()) {
-        (true, true) => &[KEYB, POW_R, POW_S],
-        (true, false) => &[KEYB],
-        (false, true) => &[POW_R, POW_S],
-        (false, false) => &[],
-    }
-}
-
-pub(crate) fn power_shown() -> bool {
-    !power_off_marker().exists()
-}
-
-pub(crate) fn set_power_shown(on: bool) {
-    let _ = if on { std::fs::remove_file(power_off_marker()) } else { std::fs::write(power_off_marker(), "1") };
-}
-
-/// Restart or shut down after a confirmation, so a stray click does not end the session.
-unsafe fn power_click(key: i32) {
-    let (q, arg) = if key == POW_R {
-        (t!("Перезагрузить компьютер?", "Restart the computer?", ja: "コンピューターを再起動しますか?", pt: "Reiniciar o computador?", zh: "要重启计算机吗？"), "/r")
-    } else {
-        (t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？"), "/s")
-    };
-    if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
-        let _ = Command::new("shutdown.exe").args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
-    }
-}
-
-/// Right click on Restart (#270): Windows' own startup options hold Safe Mode (three kinds) and "disable driver signature
-/// enforcement" for one boot, so nothing in the boot configuration has to be changed and put back.
+/// Windows' own startup options (#270): Safe Mode (three kinds) and "disable driver signature enforcement" for one boot,
+/// so nothing in the boot configuration has to be changed and put back. Right click on the Power tile in Start.
 pub(crate) unsafe fn restart_menu(x: i32) {
     let items = vec![
         fly::MItem::new(t!("Особые варианты загрузки", "Advanced startup", ja: "起動オプション", pt: "Inicialização avançada", zh: "高级启动")),
@@ -1892,102 +2174,54 @@ pub(crate) fn close_bar() {
     });
 }
 
-/// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
-unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
-    let pill = cell(l.power.0, l.power.1 - l.power.0);
-    fill(dc, pill, mix(pal().bg, pal().hover, 0.6), sc(8));
+/// Draws the pill's buttons; `cell(start, len)` is the button's rectangle along the bar.
+unsafe fn paint_pill(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
+    let keys = pill_keys();
+    if keys.is_empty() {
+        return; // no touch keyboard: the pill takes no room at all
+    }
+    let pill = cell(l.pill.0, l.pill.1 - l.pill.0);
+    // a group of its own on the glass: a lift of the frost, which stays translucent (an opaque fill reads as a white block)
+    fill(dc, pill, if dock() { glass_boost(0.45) } else { mix(pal().bg, pal().hover, 0.6) }, sc(8));
     SelectObject(dc, f_glyph);
-    for (i, &k) in power_keys().iter().enumerate() {
-        let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
+    for (i, &k) in keys.iter().enumerate() {
+        let rc = cell(l.pill.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
+        text(dc, "\u{E765}", rc, pal().text, DT_CENTER);
     }
 }
 
-/// The buttons that share the row with Start and the apps, without the hidden ones (#277).
-fn lead_keys() -> &'static [i32] {
-    if opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0 && !vert() {
-        // the wide search field takes four slots (#228)
-        return if opt(Opt::NoTaskView) == 0 { &[SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW] } else { &[SEARCH; 4] };
-    }
-    match (opt(Opt::NoSearch) == 0, opt(Opt::NoTaskView) == 0) {
-        (true, true) => &[SEARCH, TASKVIEW],
-        (true, false) => &[SEARCH],
-        (false, true) => &[TASKVIEW],
-        (false, false) => &[],
-    }
-}
-
-/// What sits in slot `i` of the row: `first` = Start before the lead buttons (#226), `corner` = Start is not in the row at all.
-fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
-    let n = lead.len() as i32;
-    if corner {
-        return if i < n { lead[i as usize] } else { i - n + 1 };
-    }
-    match i - first as i32 {
-        -1 => 0,
-        k if k < n => lead[k as usize],
-        _ => i - n,
-    }
-}
-
-/// The gear, search and Task View; `cell(start, len)` is a button's rectangle along the bar.
-unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
-    SelectObject(dc, f_glyph);
-    let all = [
-        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
-        (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
-        (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
-    ];
-    for (k, at, len, glyph) in all {
-        let Some(at) = at else { continue };
-        let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
-        if slots > 1 {
-            let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
-            glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
-            text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
-            SelectObject(dc, bar_fonts()[0]);
-            let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
-            match fly::typed().filter(|q| !q.is_empty()) {
-                Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), at, pal().dim, DT_LEFT),
-            }
-            SelectObject(dc, f_glyph);
-            continue;
-        }
-        let rc = cell(at, len);
-        glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
-        text(dc, glyph, rc, if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-    }
+/// What sits in slot `i` of the row: Start is its first slot, unless Start is pinned to the screen corner and the row
+/// starts at the first app button.
+fn slot_key(i: i32, corner: bool) -> i32 {
+    if corner { i + 1 } else { i }
 }
 
 struct Layout {
-    gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
     start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
-    x0: i32,      // first slot of the main group: Search, Task View, then Start (unless start_left) and apps
+    x0: i32,      // first slot of the main group: Start (unless start_left) and the app buttons
     bw: i32,
     gap: i32,
-    power: (i32, i32),
+    pill: (i32, i32), // the touch keyboard's pill, between the system group and the clock
     apps: (i32, i32),
     sys: (i32, i32),
-    lead: i32, // how many slots the row gives to search and Task View
     wid: (i32, i32), // the mods' widgets, between the tray icons and the system group
     clock: (i32, i32),
 }
 
 impl Layout {
+    /// The button drawn at `x` along the row (0 = Start), for a click on a lifted icon.
+    fn btn_slot(&self, x: i32) -> i32 {
+        let (d, i) = (x - self.x0, (x - self.x0) / (self.bw + self.gap));
+        if d >= 0 && d % (self.bw + self.gap) < self.bw { slot_key(i, i18n::style::start_left()) } else { NONE }
+    }
+
     fn btn_pos(&self, i: i32) -> i32 {
         if i == 0 {
             self.start_x
         } else {
-            self.x0 + (i + self.lead - i32::from(i18n::style::start_left())) * (self.bw + self.gap)
+            self.x0 + (i - i32::from(i18n::style::start_left())) * (self.bw + self.gap)
         }
-    }
-
-    /// Where a lead button (search, Task View) starts; None when it is hidden.
-    fn lead_pos(&self, key: i32) -> Option<i32> {
-        let first = opt(Opt::StartFirst) != 0 && !i18n::style::start_left();
-        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + (i as i32 + first as i32) * (self.bw + self.gap))
     }
 }
 
@@ -2043,25 +2277,24 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     let (axis, length) = if vert() { (y, rect.bottom) } else { (x, rect.right) };
     let layout = layout(length);
     let count = primary_n() as i32;
-    let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
-    drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, lead).and_then(button_key)
+    // the same slots as Layout::btn_pos: slot 0 is Start unless it is pinned to the corner
+    let shift = i32::from(i18n::style::start_left());
+    drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, shift).and_then(button_key)
 }
 
-/// The button under `axis`: button i sits in slot i + `lead` from x0 (Layout::btn_pos); Start (0) is never a target.
-fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, lead: i32) -> Option<i32> {
+/// The button under `axis`: button i sits in slot i - `shift` from x0 (Layout::btn_pos); Start (0) is never a target.
+fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, shift: i32) -> Option<i32> {
     if count <= 1 || bw <= 0 || gap < 0 || axis < x0 || axis >= apps_left { return None; }
-    Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
+    Some(((axis - x0 + gap / 2) / (bw + gap) + shift).clamp(1, count - 1))
 }
 
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
     let sl = i18n::style::start_left();
-    let btns_len = primary_n() as i32;
-    let lead = lead_keys().len() as i32;
-    let total_n = btns_len + lead; // + the search and Task View slots
+    let total_n = primary_n() as i32;
     let group_n = total_n - i32::from(sl);
-    // the tray, clock, power and widgets all live at the right end of the bar (or right after the buttons in the dock)
-    let right_w = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32 + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32;
+    // the tray, clock, the pill and widgets all live at the right end of the bar (or right after the buttons in the dock)
+    let right_w = sc(6) + clock_w() + sc(4) + sc(32) * pill_keys().len() as i32 + sc(4) + sys_w() + widgets::width() + tray_pitch() * tray_count() as i32;
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3];
     let bw_cap = if dock() { sc(58) } else { sc(44 + d) };
     let bw = if dock() {
@@ -2080,40 +2313,32 @@ fn layout(w: i32) -> Layout {
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - group_w;
     let centered = (w - group_w) / 2;
-    let (start_left_x, gear_x) = if sl {
-        let sx = sc(GEAR_X.0);
-        (sx, sx + bw + gap)
-    } else {
-        (0, sc(GEAR_X.0))
-    };
-    let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let x0 = if dock() { margin } else { if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min) }; // clear of the gear (and Start if pinned left)
-    let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
+    let x0 = if dock() { margin } else { if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(0) };
+    let start_x = if sl { 0 } else { x0 };
     // in the dock the tray follows the last button; on the full bar it hugs the screen edge
     let ww = if dock() { x0 + group_w + sc(12) + right_w } else { w };
     let clock = (ww - sc(6) - clock_w(), ww - sc(6));
-    let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
-    let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+    let pill = (clock.0 - sc(4) - sc(32) * pill_keys().len() as i32, clock.0 - sc(4));
+    let sys = (pill.0 - sc(4) - sys_w(), pill.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
-    let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
+    let apps = (wid.0 - tray_pitch() * tray_count() as i32, wid.0);
+    Layout { start_x, x0, bw, gap, pill, apps, sys, wid, clock }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
-    let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
-    let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
-    if sl {
-        if x < l.start_x + l.bw {
-            return 0; // Start reaches all the way to the screen corner
+    let (mut x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
+    if dock() {
+        // under the pointer the row is magnified: ask where that column comes from
+        if let Some(lens) = lens_now() {
+            x = lens.src_of(x as f32) as i32;
         }
-        if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
-            return GEAR;
-        }
-    } else if gear && x < l.gear_x + sc(GEAR_X.1) {
-        return GEAR;
+    }
+    let sl = i18n::style::start_left();
+    if sl && x < l.start_x + l.bw {
+        return 0; // Start reaches all the way to the screen corner
     }
     if x >= l.clock.1 {
         return SHOWDESK;
@@ -2121,23 +2346,23 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.clock.0 {
         return CLOCK;
     }
-    if x >= l.power.0 {
-        return power_keys().get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);
+    if x >= l.pill.0 {
+        return pill_keys().get(((x - l.pill.0) / sc(32)) as usize).copied().unwrap_or(NONE);
     }
     if x >= l.sys.0 {
         let d = x - l.sys.0;
-        let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
-        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
+        let (lw, ww) = (rs(SYS_LANG), wifi_w());
+        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + rs(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
     }
     if x >= l.wid.0 {
         return NONE; // a widget is text only
     }
     if x >= l.apps.0 {
-        return TAPP + (x - l.apps.0) / sc(24);
+        return TAPP + (x - l.apps.0) / tray_pitch();
     }
-    let n = primary_n() as i32 + l.lead - i32::from(sl);
+    let n = primary_n() as i32 - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, sl) }
 }
 
 // ---------- animation ----------
@@ -2181,7 +2406,8 @@ unsafe fn glow(dc: HDC, key: i32, on: bool, r: RECT, from: u32, to: u32, rad: i3
     let t = hv(key, on);
     let p = press_t(key);
     if t > 0.01 || p > 0.0 {
-        fill(dc, r, mix(mix(from, to, t), pal().accent, 0.5 * p), rad);
+        let c = if dock() { glass_boost(t) } else { mix(from, to, t) };
+        fill(dc, r, mix(c, pal().accent, 0.5 * p), rad);
     }
 }
 
@@ -2226,7 +2452,7 @@ unsafe fn appear(key: isize) -> f32 {
 /// How far the bar sits below its place: it rises in at start and drops out of the way (and back) when a fullscreen
 /// window takes the screen.
 fn bar_off() -> i32 {
-    ((1.0 - ease(BAR_P.get())) * (bar_h() + dock_gap()) as f32) as i32
+    ((1.0 - ease(BAR_P.get())) * (win_h() + dock_gap()) as f32) as i32
 }
 
 unsafe fn bar_anim(hwnd: HWND) {
@@ -2255,6 +2481,107 @@ unsafe fn bar_step(hwnd: HWND) {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
         }
     }
+    shadow_follow(hwnd); // the halo moves, hides and re-sizes with the pill (after the bar's own show/hide)
+}
+
+// ---------- the dock's shadow ----------
+
+const SHADOW_M: i32 = 14; // logical margin around the pill that holds the halo
+const SHADOW_A: f32 = 0.17; // its alpha right at the pill's outline; it fades out from there
+
+thread_local! {
+    static SHADOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    static SHADOW_DRAWN: Cell<(i32, i32, i32)> = const { Cell::new((0, 0, 0)) }; // size and margin the halo was drawn for
+}
+
+unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_PAINT {
+        // the content comes from UpdateLayeredWindow, never from GDI: just close the paint cycle
+        let mut ps: PAINTSTRUCT = zeroed();
+        BeginPaint(hwnd, &mut ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// A soft halo under the floating pill, in a window of its own: the bar's own pixels cannot leave its rounded region, and a
+/// drop shadow is what tells the eye the glass floats above the desktop instead of being painted on it.
+unsafe fn shadow_follow(bar: HWND) {
+    if !dock() {
+        let gone = SHADOW.get(); // a side bar or a bar at the top has no halo: hide the one the dock left behind
+        if !gone.is_null() && IsWindowVisible(gone) != 0 {
+            ShowWindow(gone, SW_HIDE);
+        }
+        return;
+    }
+    let mut sh = SHADOW.get();
+    if sh.is_null() {
+        let class = wide("topbar_shadow");
+        let hi = GetModuleHandleW(null());
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(shadow_proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
+        // click-through and never activated: the halo is scenery, the bar itself takes every click
+        sh = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
+        if sh.is_null() {
+            return;
+        }
+        SHADOW.set(sh);
+    }
+    let mut wr: RECT = zeroed();
+    if GetWindowRect(bar, &mut wr) == 0 || IsWindowVisible(bar) == 0 {
+        return;
+    }
+    let (m, w, winh) = (sc(SHADOW_M), wr.right - wr.left, wr.bottom - wr.top);
+    let (h, lift) = (winh - dock_lift(), dock_lift()); // the pill, not the window: the window reaches higher
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // the halo hugs the capsule, not the whole window: the window is wider than the pill it draws
+    let (pl, pr) = pill_span(w);
+    let (pw, dw, dh) = (pr - pl, pr - pl + 2 * m, h + 2 * m);
+    if pw <= 0 {
+        return;
+    }
+    let dst = POINT { x: wr.left + pl - m, y: wr.top + lift - m + sc(4) }; // lower: the light comes from above
+    let size = SIZE { cx: dw, cy: dh };
+    if SHADOW_DRAWN.get() != (dw, dh, m) {
+        let scr = GetDC(null_mut());
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: dw, biHeight: -dh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() }, ..zeroed() };
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let dib = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let dc = CreateCompatibleDC(scr);
+        let old = SelectObject(dc, dib);
+        // alpha only (premultiplied black): squared falloff from the distance to the capsule's outline, nothing under it
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (dw * dh) as usize);
+        let (cx, cy, r) = ((m + pw / 2) as f32, (m + h / 2) as f32, h as f32 / 2.0);
+        let r = r.min(pw as f32 / 2.0);
+        let spread = m as f32 * 1.25; // reaches further than the margin, so the halo has no visible edge
+        for (i, p) in px.iter_mut().enumerate() {
+            let (x, y) = ((i as i32 % dw) as f32, (i as i32 / dw) as f32);
+            let dx = ((x - cx).abs() - (pw as f32 / 2.0 - r)).max(0.0); // distance to the capsule's spine
+            let d = (dx * dx + (y - cy) * (y - cy)).sqrt() - r; // negative inside the pill
+            let t = 1.0 - d / spread;
+            // squared falloff, and only under the pill counted from its foot: a soft drop shadow, not a halo
+            let a = if d <= 0.0 || t <= 0.0 { 0 } else { (t * t * t * SHADOW_A * 255.0) as u32 };
+            *p = a.min(255) << 24;
+        }
+        let (src, blend) = (POINT { x: 0, y: 0 }, BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 });
+        UpdateLayeredWindow(sh, scr, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(dc, old);
+        DeleteObject(dib);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), scr);
+        SHADOW_DRAWN.set((dw, dh, m));
+    } else {
+        SetWindowPos(sh, null_mut(), dst.x, dst.y, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    SetWindowPos(sh, bar, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // right below the bar in z-order
+    let (bar_on, sh_on) = (IsWindowVisible(bar) != 0, IsWindowVisible(sh) != 0);
+    if bar_on && !sh_on {
+        ShowWindow(sh, SW_SHOWNOACTIVATE);
+    } else if !bar_on && sh_on {
+        ShowWindow(sh, SW_HIDE);
+    }
 }
 
 /// True when the foreground window covers the whole primary monitor (game, F11 video, presentation).
@@ -2267,6 +2594,12 @@ unsafe fn fullscreen_now(bar: HWND) -> bool {
 unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fg = GetForegroundWindow();
     if fg.is_null() || fg == bar || IsWindowVisible(fg) == 0 {
+        return None;
+    }
+    // our own panels are not games: the launchpad covers the screen exactly like a fullscreen app
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
         return None;
     }
     let mut mi: MONITORINFO = zeroed();
@@ -2418,6 +2751,29 @@ unsafe fn dock_covered() -> bool {
 }
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
+/// A switcher that is no longer on screen must not keep owning the keyboard: the hook swallows the arrows, Enter and
+/// Delete while it thinks the switcher is up, so a flag left set (a message lost, a window rebuilt) would make Enter
+/// dead in every program. Nothing else can notice that in time - the tick does.
+fn self_heal_switcher() {
+    if !SWITCHING.load(Relaxed) {
+        return;
+    }
+    // TOPBAR_KEYLOG=1: a flag that is set this long after the keyseeing is worth seeing in the log too
+    if std::env::var_os("TOPBAR_KEYLOG").is_some() {
+        use std::io::Write;
+        if let Some(dir) = std::env::var_os("TEMP").map(std::path::PathBuf::from) {
+            let line = format!("tick switcher=1 shown={} visible={}\n", u8::from(SW_SHOWN.load(Relaxed)), unsafe { u8::from(IsWindowVisible(SWWND.get()) != 0) });
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("topbar-keys.log")) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+    if !SW_SHOWN.load(Relaxed) || unsafe { IsWindowVisible(SWWND.get()) } == 0 {
+        SWITCHING.store(false, Relaxed);
+        SW_SHOWN.store(false, Relaxed);
+    }
+}
+
 unsafe fn keep_in_place(hwnd: HWND) {
     if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
         return;
@@ -2509,6 +2865,22 @@ pub(crate) unsafe fn bring(w: HWND) {
     }
 }
 
+pub(crate) const GLASS_KEY: u32 = 0x00000000; // COLORREF: pure black is the transparent backdrop of the glass pill
+// What the frost reads as over an ordinary desktop: a highlight fades in from this, never from the black key —
+// a fill that starts at black passes through the key while it fades and flashes a dark box on the way in and out.
+const GLASS_INK: u32 = 0xEE; // alpha of everything drawn over the frost (icons, text, highlights)
+// The frost itself: white, a little cooler and lighter at the top, and translucent enough to feel like glass.
+// Over a dark window this is what keeps the bar white: 62 % of white over near-black only makes a grey slab.
+const FROST_TOP: u32 = 202; // 79 % at the top of the pill
+const FROST_BOT: u32 = 176; // 69 % at its foot
+const FROST_BLUE: u32 = 12; // a whisper of cold in the white
+
+/// A highlight that lifts the glass instead of painting on it. The RGB is the frost key (black) with the amount in the
+/// blue channel, so paint() can tell "more frost here" from "content": an opaque fill would sit on the translucent pill
+/// as a solid white block over a dark desktop, which is exactly what these replaced.
+pub(crate) fn glass_boost(amount: f32) -> u32 {
+    ((amount.clamp(0.0, 1.0) * 255.0) as u32) << 16 // COLORREF: r = 0, g = 0, b = amount
+}
 const GIT_BASH_EXE: &str = r"C:\Git\git-bash.exe";
 
 /// Ctrl+Alt+T: always open a fresh git-bash in the user's home folder. git-bash.exe is only a launcher that spawns a
@@ -2564,6 +2936,40 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteBrush(br as *mut GpBrush);
     GdipDeletePath(path);
     GdipDeleteGraphics(g);
+}
+
+/// How much of the dock's capsule (from `left` to `right`, `h` tall) covers a point of the bar window: 1 inside, 0
+/// outside, a 1 px anti-aliased band between. This is the outline paint() writes into the alpha channel, the shape
+/// WM_NCHITTEST lets clicks through and the halo the shadow window draws around.
+fn capsule_cover(x: f32, y: f32, left: f32, right: f32, h: f32) -> f32 {
+    let (w, r) = ((right - left).max(0.0), h / 2.0);
+    let r = r.min(w / 2.0);
+    let dx = ((x - (left + right) / 2.0).abs() - (w / 2.0 - r)).max(0.0); // distance to the capsule's spine, along x
+    let d = (dx * dx + (y - h / 2.0) * (y - h / 2.0)).sqrt() - r; // > 0 outside the capsule
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// The dock's capsule in window coordinates: from the pill's left padding to its right one. The window itself stays a
+/// fixed width (place() and the work area depend on it), and the part the content does not reach stays see-through.
+/// The pill as drawn without the lens: used by the lens's own "is the pointer on the pill?" test.
+fn pill_span_rest(w: i32) -> (i32, i32) {
+    let l = layout(w);
+    ((l.start_x.min(l.x0) - sc(12)).max(0), (l.clock.1 + sc(10)).min(w))
+}
+
+unsafe fn pill_span(w: i32) -> (i32, i32) {
+    let l = layout(w);
+    // left of the group, or the corner Start when that is pinned away from it. The padding is also the only empty spot
+    // left to right-click for the bar's own menu, now that the gear button is gone.
+    let (mut left, right) = ((l.start_x.min(l.x0) - sc(12)).max(0), (l.clock.1 + sc(10)).min(w));
+    if dock() {
+        if let Some(lens) = lens_now() {
+            // only the left end needs room: the Start orb swells by up to a/2 on each side, and the glass must be there
+            let pad_l = (icon_px() as f32 * lens.a * 0.5) as i32 + sc(10);
+            left = left.min(l.start_x.min(l.x0) - pad_l);
+        }
+    }
+    (left.max(0), right.min(w))
 }
 
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
@@ -2675,10 +3081,9 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let cx = (lft + rgt) / 2;
     let left = i18n::style::side() == i18n::style::Side::Left;
     let hot = HOT.get();
+    let lens = lens_now(); // the pointer's magnifier over the pill (dock only)
     let active_bg = mix(pal().active, pal().accent, 0.12);
     let cell = |y: i32, len: i32| RECT { left: lft, top: y, right: rgt, bottom: y + len };
-
-    paint_lead(dc, &l, hot, f_glyph, cell);
 
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
@@ -2688,11 +3093,19 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
-            }
-            if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+            if dock() {
+                // the Dock's feedback is the magnification itself plus the dot under the icon (as on a Mac); a box on the
+                // slot would sit under a grown icon at the old size. Only a flashing app lights its slot.
+                if att {
+                    fill(dc, lens_cell(lens.as_ref(), r), glass_boost(0.5), sc(8));
+                }
+            } else {
+                if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                    fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                }
+                if att {
+                    fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                }
             }
             if i == 0 {
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
@@ -2727,60 +3140,64 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 
     fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
 
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, tray_pitch()), pal().bg, pal().hover, sc(8));
     let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
-    chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    chevron(dc, cx, l.apps.0 + tray_pitch() / 2, rs(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
-            let y = l.apps.0 + i as i32 * sc(24);
-            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, sc(24)), pal().bg, pal().hover, sc(8));
+            let y = l.apps.0 + i as i32 * tray_pitch();
+            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, tray_pitch()), pal().bg, pal().hover, sc(8));
+            let t = hv(AURA + i as i32, ti.alert); // the light rises when the app has something unread, and goes the same way
+            if t > 0.02 {
+                AURAS.with_borrow_mut(|v| v.push((cx, y + tray_pitch() / 2, tray_icon() as f32 / 2.0 + sc(1) as f32, t)));
+            }
             if !ti.icon.is_null() {
-                let size = icon_sc(16);
-                DrawIconEx(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                let size = tray_icon();
+                DrawIconEx(dc, cx - size / 2, y + (tray_pitch() - size) / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
             }
         }
     });
 
-    paint_power(dc, &l, hot, f_glyph, cell);
-    glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
-    let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
-    if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
-    }
-    text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
-    let y0 = l.sys.0 + sc(SYS_LANG);
-    net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
+    paint_pill(dc, &l, hot, f_glyph, cell);
+    glow(dc, LANG, hot == LANG, cell(l.sys.0, rs(SYS_LANG)), pal().bg, pal().hover, sc(8));
+    let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick) || fly::is_open(fly::Kind::Vol));
+    text(dc, &lang_name(), cell(l.sys.0, rs(SYS_LANG)), pal().text, DT_CENTER);
+    let y0 = l.sys.0 + rs(SYS_LANG);
+    net_icon(dc, cx, y0 + wifi_w() / 2, if dock() { sc(22) } else { icon_sc(17) }, f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
-    let y1 = y0 + sc(SYS_WIFI);
-    text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    let y1 = y0 + wifi_w();
+    text(dc, vg, cell(y1, rs(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
-        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
-        let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
+        let (bw, bh) = (rs(SYS_BAT_W), rs(11));
+        let (bx, by) = (cx - bw / 2 - sc(1), y1 + rs(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
-        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
+        let c = mix(pal().bg, pal().hover, tg);
+        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, c, sc(3));
         let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
         fill(dc, RECT { left: bx + sc(2), top: by + sc(2), right: bx + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        text(dc, &format!("{pct}%"), cell(y1 + rs(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
+    let on = lens_begin(dc, lens.as_ref(), cb);
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if on {
+        lens_end(dc);
+    }
 }
 
 thread_local! {
@@ -2846,7 +3263,8 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
+    let heavy = if dock() { 0x1000u64 } else { 0 }; // the glass gets a different font quality
+    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ heavy;
     let (fonts, k) = FONTS.get();
     if k == key {
         return fonts;
@@ -2855,9 +3273,11 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
         DeleteObject(f);
     });
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
-    let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
+    let quality = if dock() { 4 } else { 5 }; // ANTIALIASED_QUALITY on the glass, CLEARTYPE_QUALITY elsewhere
+    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, quality, 0, f.as_ptr());
+    // the dock's own sizes: its app icons are 48 px, so 13 px text and 10 px glyphs next to them look lost
+    let (txt, small, glyph, bold) = if dock() { (15, 13, 22, 15) } else { (13 * pct / 100, 12 * pct / 100, winrust_common::iconfont::icon_px((16.0 * icon_size as f32 / 100.0).round() as i32), 13 * pct / 100) };
+    let fonts = [font(&face, txt, 400), font(&face, small, 400), font(&gface, glyph, 400), font(&face, bold, 600)];
     FONTS.set((fonts, key));
     fonts
 }
@@ -2867,15 +3287,58 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let h = cr.bottom;
+    let winh = cr.bottom; // the whole window; the dock's window is taller than the glass it draws
+    // the dock draws straight into a 32bpp DIB: GDI leaves its alpha byte alone, so everything is painted opaque and
+    // the last step (see below) turns the black backdrop into the frost and the rest into near-opaque content, which
+    // UpdateLayeredWindow then composites over the desktop
+    let glass = dock();
+    let cap_top = if glass { dock_lift() } else { 0 }; // the pill sits at the window's foot, room for a lifted icon above
+    let h = winh - cap_top; // what the drawing code calls the bar's height: the pill's
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-    let old = SelectObject(dc, bmp);
+    AURAS.with_borrow_mut(|v| v.clear()); // refilled by the tray icons below, lit after the glass pass
+    let (dc, bmp, old, bits) = if glass {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cr.right, biHeight: -winh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() },
+            ..zeroed()
+        };
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let dib = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let dc = CreateCompatibleDC(wdc);
+        let old = SelectObject(dc, dib);
+        (dc, dib, old, bits)
+    } else {
+        let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, winh));
+        let old = SelectObject(dc, bmp);
+        (dc, bmp, old, null_mut())
+    };
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    if glass {
+        let br = CreateSolidBrush(GLASS_KEY);
+        FillRect(dc, &cr, br);
+        DeleteObject(br);
+        // GDI blends alpha-bearing icons against the destination alpha: leave it opaque while drawing,
+        // then turn the black backdrop into a hole at the end of paint()
+        for p in std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * winh) as usize) {
+            *p |= 0xFF00_0000;
+        }
+        // everything below draws in the pill's own coordinates; the window reaches dock_lift() higher for the icons
+        SetViewportOrgEx(dc, 0, cap_top, null_mut());
+        // a bright lit edge along the straight top of the pill and a soft shade at its foot, which is what makes the
+        // slab read as glass; the round ends get their own anti-aliased outline from the alpha below and need neither
+        let (pl, pr) = pill_span(cr.right);
+        for (y, c) in [(0, rgb(255, 255, 255)), (h - 1, rgb(206, 214, 229))] {
+            let edge = RECT { left: pl + h / 2, top: y, right: pr - h / 2, bottom: y + 1 };
+            let br = CreateSolidBrush(c);
+            FillRect(dc, &edge, br);
+            DeleteObject(br);
+        }
+    } else {
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
+    let mut orb_on = false; // the Start orb was drawn: its water keeps the bar animating
 
     'horiz: {
 
@@ -2889,32 +3352,62 @@ unsafe fn paint(hwnd: HWND) {
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     let hot = HOT.get();
+    let lens = lens_now(); // the pointer's magnifier over the pill (dock only)
+    if std::env::var_os("TOPBAR_LENS_DEBUG").is_some() {
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        let mut wr: RECT = zeroed();
+        GetWindowRect(BAR.load(Relaxed) as HWND, &mut wr);
+        let _ = std::fs::write(std::env::temp_dir().join("lens-debug.txt"), format!("cursor={},{} win={},{}..{},{} dock={} lens={:?}\n", p.x, p.y, wr.left, wr.top, wr.right, wr.bottom, dock(), lens.as_ref().map(|l| (l.c, l.r, l.k))));
+    }
     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
 
-    paint_lead(dc, &l, hot, f_glyph, cell);
+    // Icons are drawn after the rest, biggest last: a magnified one must sit on top of its neighbours, not under them.
+    let mut icons: Vec<(i32, i32, i32, HICON, i32)> = Vec::new(); // size, centre, top, icon, button
 
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
             let x = l.btn_pos(i as i32);
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
+            let rest = (r.left + r.right) / 2; // where the icon lives without the lens
+            let grow = lens_scale(lens.as_ref(), rest);
+            let centre = lens_at(lens.as_ref(), rest);
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
-            }
-            if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+            if dock() {
+                // the Dock's feedback is the magnification itself plus the dot under the icon (as on a Mac); a box on the
+                // slot would sit under a grown icon at the old size. Only a flashing app lights its slot.
+                if att {
+                    fill(dc, lens_cell(lens.as_ref(), r), glass_boost(0.5), sc(8));
+                }
+            } else {
+                if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                    fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                }
+                if att {
+                    fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                }
             }
             if i == 0 {
-                // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
-                let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
-                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
-                for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                // the Windows 7 orb: a glass ball that swells with the row and glows under the pointer. On a plain bar
+                // (no glass under it) the old four tiles stay: there is no frost for the orb's glow to sit on.
+                let size = (icon_px() as f32 * (1.0 + 0.12 * th) * (1.0 - 0.14 * tp) * grow) as i32;
+                let r0 = size as f32 / 2.0;
+                if glass {
+                    // in the content layer, like the icons: the pill's lens has to see it too
+                    let phase = (now_ms() % 4_000_000) as f32 * 0.001;
+                    start_orb(bits as *mut u32, cr.right, winh, centre, bot - sc(6) - size / 2 + cap_top, r0, th, tp, phase);
+                    orb_on = true;
+                } else {
+                    let t = (size as f32 * 0.42) as i32;
+                    let g = sc(1).max(1);
+                    let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
+                    for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
+                        let (px, py) = (centre + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
+                        fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                    }
                 }
                 continue;
             }
@@ -2924,88 +3417,105 @@ unsafe fn paint(hwnd: HWND) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            // squeezes on click, grows in when new, lifts a pixel on hover
-            let mag = dock_mag(i as i32, hot);
-            let isz = (icon_px() as f32 * mag * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            // squeezes on click, grows in when new, and swells with the lens (see dock_lens)
+            let isz = (icon_px() as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key)) * if dock() { grow } else { 1.0 }) as i32;
             if !ic.is_null() {
-                // the Dock magnifies upward from a fixed foot; the normal bar keeps the old centred drawing
-                let iy = if dock() { bot - sc(6) - isz } else { mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32 };
-                DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                if dock() {
+                    // lifted out of the Dock: upward from a fixed foot, and its place along the row is settled below,
+                    // once the biggest icon of the wave is known (the neighbours have to step aside for it)
+                    icons.push((isz, centre, bot - sc(6) - isz, ic, i as i32));
+                } else {
+                    icons.push((isz, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, i as i32));
+                }
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
                 let py = bot - sc(4);
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (l.bw - pw) / 2, top: py, right: x + (l.bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
+                let dcx = if dock() { centre } else { x + l.bw / 2 };
+                fill(dc, RECT { left: dcx - pw / 2, top: py, right: dcx + pw / 2, bottom: py + sc(3) }, col, sc(3));
                 if b.wins.len() > 1 {
                     // a second, shorter pill: more than one window behind this button
-                    fill(dc, RECT { left: x + (l.bw + pw) / 2 + sc(2), top: py, right: x + (l.bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
+                    fill(dc, RECT { left: dcx + pw / 2 + sc(2), top: py, right: dcx + pw / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
                 }
             }
         }
     });
 
+    // Largest last: a swelling icon sits on top of the neighbours it overlaps, as it does on a Mac.
+    icons.sort_by_key(|&(isz, ..)| isz); // a stable sort keeps the row's order at rest
+    let mut drawn: Vec<(RECT, i32)> = Vec::new();
+    for (isz, centre, iy, ic, slot) in &icons {
+        let ix = *centre - isz / 2;
+        DrawIconEx(dc, ix, *iy, *ic, *isz, *isz, 0, null_mut(), DI_NORMAL);
+        if dock() {
+            // a magnified icon reaches above the pill; that part belongs to it for the mouse too (see WM_NCHITTEST)
+            let r = RECT { left: ix, top: iy + cap_top, right: ix + isz, bottom: iy + cap_top + isz };
+            drawn.push((r, *slot));
+        }
+    }
+    ICON_RECTS.replace(drawn);
+
     // a hairline between the app buttons and the tray side
     fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
 
     // tray apps
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
     SelectObject(dc, f_glyph);
     let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
     let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-    let cc = cell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    chevron(dc, l.apps.0 + tray_pitch() / 2, mid, rs(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
-            let x = l.apps.0 + i as i32 * sc(24);
-            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), pal().bg, pal().hover, sc(8));
+            let x = l.apps.0 + i as i32 * tray_pitch();
+            let cxt = x + tray_pitch() / 2;
+            let grow = 1.0;
+            let t = hv(AURA + i as i32, ti.alert); // the light rises when the app has something unread, and goes the same way
+            if t > 0.02 {
+                AURAS.with_borrow_mut(|v| v.push((cxt, mid, tray_icon() as f32 / 2.0 + sc(1) as f32, t)));
+            }
             if !ti.icon.is_null() {
-                let size = icon_sc(16);
-                DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                let size = (tray_icon() as f32 * grow) as i32;
+                DrawIconEx(dc, cxt - size / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
             }
         }
     });
 
     widgets::paint(dc, l.wid.0, top, bot);
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
-    paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+    paint_pill(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
-    glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
-    let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
-    if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
-    }
-    let x = tb.left + sc(SYS_LANG);
-    text(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
+    let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick) || fly::is_open(fly::Kind::Vol));
+    let x = tb.left + rs(SYS_LANG);
+    SelectObject(dc, f_txt);
+    text(dc, &lang_name(), cell(tb.left, rs(SYS_LANG)), pal().text, DT_CENTER);
+    net_icon(dc, x + wifi_w() / 2, mid, if dock() { sc(22) } else { icon_sc(17) }, f_glyph); // nothing at all on a cable: wifi_w() is 0 then
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
-    let xv = x + sc(SYS_WIFI);
-    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    let xv = x + wifi_w();
+    text(dc, vg, cell(xv, rs(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
-        let x = xv + sc(SYS_VOL);
+        let x = xv + rs(SYS_VOL);
         let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
-        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
+        let (bw, bh) = (rs(SYS_BAT_W), rs(11));
         let by = mid - bh / 2;
         fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
-        fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
+        let c = mix(pal().bg, pal().hover, tg);
+        fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, c, sc(3));
         let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
         fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
         SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), rs(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
@@ -3013,15 +3523,82 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+    if glass {
+        // everything drawn above went through GDI, which may still hold it queued: the pixels are read and written
+        // directly below, so flush first
+        GdiFlush();
+        // the black backdrop becomes the frost: white, a little lighter at the top than at the foot, cool enough to
+        // read as glass over a warm desktop. Everything drawn over it keeps a near-opaque alpha, so icons and text
+        // stay crisp instead of melting into the desktop.
+        let w = cr.right.max(1) as u32;
+        let rows = (h.max(1) as u32).saturating_sub(1).max(1);
+        // the settings' transparency slider drives the frost itself: the dock has no window alpha of its own
+        let op = (i18n::style::bar_opacity() as u32).clamp(30, 100);
+        let (top, bot) = (FROST_TOP * op / 100, FROST_BOT * op / 100);
+        let (pl, pr) = pill_span(cr.right);
+        let (fl, fr, fh) = (pl as f32, pr as f32, h as f32);
+        let lift = cap_top.max(0) as u32;
+        for (i, p) in std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * winh) as usize).iter_mut().enumerate() {
+            let (x, y) = ((i as u32 % w) as f32 + 0.5, (i as u32 / w) as u32);
+            // the pill's own outline: anti-aliased here, not by a 1-bit window region (#349). Above the pill there is
+            // nothing but the lifted icons, so the outline test only applies to the pill itself.
+            let cover = if y < lift { 0.0 } else { capsule_cover(x, (y - lift) as f32 + 0.5, fl, fr, fh) };
+            let fade = |v: u32| (v as f32 * cover) as u32;
+            let (b, g, r) = (*p & 255, (*p >> 8) & 255, (*p >> 16) & 255);
+            if r < 12 && g < 12 {
+                // the glass: black is its backdrop and the blue channel lifts it (glass_boost), so a highlight stays
+                // translucent instead of painting an opaque block over a dark desktop
+                if y < lift {
+                    *p = 0; // above the pill: see-through, and clicks go to the window behind
+                } else {
+                    let yy = (y - lift).min(rows);
+                    let a = top - (top - bot) * yy / rows;
+                    let a = a + ((255 - a) as f32 * (b as f32 / 255.0)) as u32;
+                    *p = fade(a) << 24 | fade(a) << 16 | fade(a) << 8 | fade((a + FROST_BLUE).min(255)); // premultiplied frost
+                }
+            } else {
+                // content: opaque, and *not* masked by the pill's outline. A magnified icon rises above the glass and may
+                // reach past its rounded ends, and the capsule's edge used to fade it there — a swollen icon looked cut
+                // off along the pill's curve. The glass itself keeps its own outline from `cover` above.
+                let a = GLASS_INK;
+                let m = |s: u32| (((*p >> s) & 255) * a) / 255;
+                *p = a << 24 | m(16) << 16 | m(8) << 8 | m(0);
+            }
+        }
+        GdiFlush();
+        // an app with something unread: a faint warm light behind its tray icon, no badge, no motion after the fade
+        AURAS.with_borrow(|v| {
+            for &(cx, cy, r, t) in v.iter() {
+                aura(bits as *mut u32, cr.right, winh, cap_top, cx, cy, r, t, (pl as f32, pr as f32, h as f32));
+            }
+        });
+        let mut wr: RECT = zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        let (dst, size, src) = (POINT { x: wr.left, y: wr.top }, SIZE { cx: cr.right, cy: winh }, POINT { x: 0, y: 0 });
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let scr = GetDC(null_mut());
+        UpdateLayeredWindow(hwnd, scr, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
+        ReleaseDC(null_mut(), scr);
+    } else {
+        BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+    }
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
+    if glass {
+        shadow_follow(hwnd); // the halo follows the capsule, which moves with the clock and the tray
+    }
     if BUSY.get() {
         SetTimer(hwnd, 4, 16, None); // next animation frame
     } else {
         KillTimer(hwnd, 4);
+    }
+    // the orb's water: a slow frame every 70 ms while it is on screen (not behind a fullscreen app, bar not hidden)
+    if orb_on && !FULLSCREEN.load(Relaxed) && BAR_P.get() > 0.99 {
+        SetTimer(hwnd, 11, 70, None);
+    } else {
+        KillTimer(hwnd, 11);
     }
     EndPaint(hwnd, &ps);
 }
@@ -3490,6 +4067,7 @@ unsafe fn open_cleaner() {
     }
 }
 
+/// The window of the running rs-launcher, if any (Run mode and the Alt+Space hotkey are its own).
 unsafe extern "system" fn find_launcher(h: HWND, lp: LPARAM) -> i32 {
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32).max(0) as usize;
@@ -3500,24 +4078,11 @@ unsafe extern "system" fn find_launcher(h: HWND, lp: LPARAM) -> i32 {
     1
 }
 
-/// Asks the running rs-launcher to show itself by sending the message its Alt+Space hotkey produces.
-/// Faking the key presses did not reliably reach it from this (elevated) process. false = it is not running.
-unsafe fn open_launcher() -> bool {
-    let mut h: HWND = null_mut();
-    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
-    if h.is_null() {
-        return false;
-    }
-    AllowSetForegroundWindow(u32::MAX); // else no focus, so no click-outside close (#292)
-    PostMessageW(h, WM_HOTKEY, 1, (MOD_ALT | MOD_NOREPEAT) as isize | ((VK_SPACE as isize) << 16));
-    true
-}
-
 /// Right click on Start: the Win+X menu (Explorer's own is gone with the bar).
 unsafe fn start_menu() {
     let bar = BAR.load(Relaxed) as HWND;
     // (label in ru/en/ja/pt/zh, target); "!" targets are actions of ours, the rest goes through `open`
-    let tools: [(&str, &str, &str, &str, &str, &str); 16] = [
+    let tools: [(&str, &str, &str, &str, &str, &str); 18] = [
         ("Центр мобильности", "Mobility Center", "モビリティ センター", "Central de Mobilidade", "移动中心", "mblctr.exe"),
         ("Приложения и возможности", "Apps and Features", "アプリと機能", "Aplicativos e Recursos", "应用和功能", "ms-settings:appsfeatures"),
         ("Электропитание", "Power Options", "電源オプション", "Opções de Energia", "电源选项", "powercfg.cpl"),
@@ -3534,6 +4099,9 @@ unsafe fn start_menu() {
         ("Выполнить", "Run", "ファイル名を指定して実行", "Executar", "运行", "!run"),
         ("Рабочий стол", "Desktop", "デスクトップ", "Área de Trabalho", "桌面", "!desktop"),
         ("Представление задач", "Task View", "タスク ビュー", "Visão de Tarefas", "任务视图", "!taskview"),
+        // the two entries the launchpad dropped with the old Start panel's footer
+        ("Магазин модов", "Mod store", "MOD ストア", "Loja de mods", "模组商店", "!store"),
+        ("Перезагрузить в…", "Restart to…", "再起動先…", "Reiniciar em…", "重启到…", "!restartmenu"),
     ];
     let power = [("Блокировка", "Lock", "ロック", "Bloquear", "锁定", "!lock"), ("Сон", "Sleep", "スリープ", "Suspender", "睡眠", "!sleep"), ("Гибернация", "Hibernate", "休止状態", "Hibernar", "休眠", "!hibernate"), ("Перезагрузка", "Restart", "再起動", "Reiniciar", "重启", "!restart"), ("Завершение работы", "Shut down", "シャットダウン", "Desligar", "关机", "!shutdown")];
     let mut items = Vec::new();
@@ -3555,6 +4123,10 @@ unsafe fn start_menu() {
             "!run" => run_box(),
             "!desktop" => winrust_common::desktop::toggle(),
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
+            "!store" => {
+                fly::open_store(); // the mod store lives in rust-search: it may not be installed
+            }
+            "!restartmenu" => crate::restart_menu(tip_cx(&bar_layout(bar), 0)), // Safe Mode / UEFI: needs a spot on screen
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
             "!hibernate" => quiet(Command::new("shutdown").arg("/h")),
@@ -3724,57 +4296,14 @@ unsafe fn tile_windows() {
     TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
 }
 
-/// The end of what was typed (the pill is narrow), with a caret.
-fn pill_text(q: &str) -> String {
-    let skip = q.chars().count().saturating_sub(16);
-    format!("{}|", q.chars().skip(skip).collect::<String>())
-}
-
 unsafe fn click(h: i32, left: bool, mid: bool) {
     match h {
-        // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
-        SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
-            fly::toggle(fly::Kind::Start);
-            let bar = BAR.load(Relaxed) as HWND;
-            let (mut r, mut c): (RECT, RECT) = (zeroed(), zeroed());
-            GetWindowRect(bar, &mut r);
-            GetClientRect(bar, &mut c);
-            if fly::is_open(fly::Kind::Start) {
-                if let Some(x) = layout(c.right).lead_pos(SEARCH) {
-                    fly::move_over_pill(r.left + x);
-                }
-            }
-        }
-        SEARCH if left => {
-            // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
-            let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
-            if let Some(exe) = exe {
-                if !open_launcher() {
-                    // killed: restart it; faked Alt+Space opens the window menu (#291)
-                    let _ = i18n::launch::program(&exe.to_string_lossy());
-                    fly::toggle(fly::Kind::Start);
-                }
-            } else {
-                fly::toggle(fly::Kind::Start);
-            }
-        }
-        // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
-        // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
-        TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
-        TASKVIEW if left => {
-            if IsWindowVisible(SWWND.get()) != 0 {
-                SWITCHING.store(false, Relaxed);
-                alt_done(true);
-            } else {
-                SWITCHING.store(true, Relaxed);
-                alt_tab(false);
-            }
-        }
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
-        VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
+        VOL_I => fly::toggle_click(fly::Kind::Vol), // the sound popover: small, like the speaker it belongs to
+        BAT_I => fly::toggle_click(fly::Kind::Quick),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -3792,10 +4321,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             });
         }
         SHOWDESK if left => winrust_common::desktop::toggle(),
-        POW_R | POW_S if left => power_click(h),
-        POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
-        GEAR => bar_settings(),
         TAPP..=-900 => {
             let slot = (h - TAPP) as usize;
             if slot == 0 {
@@ -3886,16 +4412,14 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     // along the bar: screen x for a bottom bar, screen y for a side bar
     (if vert() { 0 } else { bar_x_w().0 }) + match h {
-        GEAR => l.gear_x + sc(GEAR_X.1 / 2),
-        SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
-        POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
-        LANG => l.sys.0 + sc(21),
-        WIFI_I => l.sys.0 + sc(58),
-        VOL_I => l.sys.0 + sc(90),
-        BAT_I => l.sys.0 + sc(130),
-        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
+        KEYB => l.pill.0 + sc(16),
+        LANG => l.sys.0 + rs(SYS_LANG) / 2,
+        WIFI_I => l.sys.0 + rs(SYS_LANG) + wifi_w() / 2,
+        VOL_I => l.sys.0 + rs(SYS_LANG) + wifi_w() + rs(SYS_VOL) / 2,
+        BAT_I => l.sys.0 + rs(SYS_LANG) + wifi_w() + rs(SYS_VOL) + rs(SYS_BAT) / 2,
+        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * tray_pitch() + tray_pitch() / 2,
         i => l.btn_pos(i) + l.bw / 2,
     }
 }
@@ -4025,6 +4549,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
+        WM_TIMER if wp == 11 => {
+            // the orb's water: one more frame, the wave has moved
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
@@ -4036,6 +4564,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            self_heal_switcher(); // a switcher flag left set would make Enter dead in every program
             refresh_status();
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
@@ -4049,10 +4578,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             keep_in_place(hwnd);
             repaint_if_changed(hwnd, true);
         }
+        WM_NCHITTEST if dock() => {
+            // the pill's rounded ends are see-through: a click there belongs to whatever is behind the bar
+            let (sx, sy) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            let (w, h, lift) = ((wr.right - wr.left) as f32, (wr.bottom - wr.top) as f32, dock_lift());
+            let (pl, pr) = pill_span(w as i32);
+            let (x, y) = ((sx - wr.left) as f32 + 0.5, (sy - wr.top) as f32 + 0.5);
+            let cap_h = h - lift as f32;
+            let inside = y >= lift as f32 && capsule_cover(x, y - lift as f32, pl as f32, pr as f32, cap_h) > 0.0;
+            // above the pill there is only the room a magnified icon reaches into: that part of the icon is still its own
+            let on_icon = ICON_RECTS.with_borrow(|v| {
+                v.iter().any(|&(r, _)| {
+                    let (rx, ry) = ((sx - wr.left) as i32, (sy - wr.top) as i32);
+                    rx >= r.left && rx < r.right && ry >= r.top && ry < r.bottom
+                })
+            });
+            return if inside || on_icon { HTCLIENT as isize } else { HTTRANSPARENT as isize };
+        }
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
+            // a tray icon dragged across the bar: the chevron lights up as the drop target while the pointer is on it
+            let tray_drag = BDRAG.with_borrow_mut(|d| d.as_mut().map(|d| {
+                if (x - d.x).abs() >= sc(4) || (y - d.y).abs() >= sc(4) {
+                    d.moved = true;
+                }
+                d.moved
+            }));
+            if tray_drag == Some(true) {
+                let over = hit(hwnd, x, y) == TAPP || over_fly(hwnd, x, y);
+                let want = if over { TAPP } else { NONE };
+                if HOT.replace(want) != want {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                second::invalidate();
+                return 0;
+            }
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
                 if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
@@ -4071,6 +4635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if h != NONE {
                     SetTimer(hwnd, 2, 450, None);
                 }
+                InvalidateRect(hwnd, null(), 0);
+            } else if dock() {
+                // the lens follows the pointer everywhere on the pill — icons, the tray, the volume glyph, the clock —
+                // not only over an app button: without this the right side only moved on the 70 ms water frames, which
+                // read as a stepping lens
                 InvalidateRect(hwnd, null(), 0);
             }
         }
@@ -4107,6 +4676,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
+                if let Some((t, key)) = tray_at(h) {
+                    // a tray icon: it may be dragged onto the chevron, so the click waits for the release
+                    BDRAG.set(Some(TrayDrag { t, key, x, y, moved: false }));
+                    SetCapture(hwnd);
+                    hide_tip(hwnd);
+                    press(h);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
             }
             let x = if vert() { (lp >> 16) as i16 as i32 } else { x }; // position along the bar
             hide_tip(hwnd);
@@ -4124,6 +4702,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONUP => {
+            // take first: ReleaseCapture sends WM_CAPTURECHANGED, which otherwise clears the drag before we read it
+            let tdrag = BDRAG.take();
+            if let Some(d) = tdrag {
+                ReleaseCapture();
+                let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let target = hit(hwnd, x, y);
+                if d.moved && (target == TAPP || over_fly(hwnd, x, y)) {
+                    toggle_shown(&d.key); // dragged onto the chevron or the open panel: back into the overflow
+                } else if !d.moved {
+                    tray_click(d.t, true); // a plain click still opens the app, as it did on press before
+                }
+                HOT.set(NONE);
+                KillTimer(hwnd, 9);
+                hide_tip(hwnd); // the drop target's highlight goes
+                InvalidateRect(hwnd, null(), 0);
+                second::invalidate();
+                return 0;
+            }
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
                 ReleaseCapture();
@@ -4137,7 +4733,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED => {
+            BDRAG.take();
+            if BUTTON_DRAG.take().is_some_and(|d| d.moved) {
+                save_button_order();
+            }
+        }
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
@@ -4168,7 +4769,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     0
 }
 
+/// Undo what a killed bar leaves behind (hidden taskbar, reserved work area): used from the panic hook, so the desktop
+/// still has a taskbar when the bar is gone.
+unsafe fn restore_for_crash() {
+    show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
+    set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) });
+    second::restore_work_areas();
+}
+
 fn main() {
+    // A panic inside a window procedure takes the whole bar down (Windows reports 0xc000041d and no text at all): leave
+    // the reason in a file next to the settings, so a crash can be read back instead of guessed.
+    std::panic::set_hook(Box::new(|p| {
+        let path = appdata_file("topbar-panic.txt");
+        let at = p.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let _ = std::fs::write(&path, format!("{p}\n{at}\n"));
+        // Windows ends the process right after a panic inside a window procedure: give the desktop its taskbar back first,
+        // so a crash never leaves it without one (and without the strip the bar had reserved).
+        unsafe { restore_for_crash() };
+    }));
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
@@ -4176,6 +4795,13 @@ fn main() {
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
             second::restore_work_areas();
             announce(); // a killed bar took its tray icons with it; apps re-register with explorer
+            return;
+        }
+        // `topbar --probe-unread`: what the unread probe sees right now (unread.rs), for trying it out by hand
+        if std::env::args().any(|a| a == "--probe-unread") {
+            // no console in this subsystem: the answer goes to a file next to the temp folder
+            let p = std::env::temp_dir().join("topbar-unread.txt");
+            let _ = std::fs::write(&p, format!("wechat unread: {}", unread::wechat_unread()));
             return;
         }
         if std::env::args().any(|a| a == "--shot") {
@@ -4194,7 +4820,13 @@ fn main() {
             GdiplusStartup(&mut tok, &inp, null_mut());
             fly::init(GetModuleHandleW(null()));
             fly::PREVIEW.store(true, Relaxed);
-            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else { fly::Kind::Quick });
+            fly::toggle(match p.as_str() {
+                "wifi" => fly::Kind::Wifi,
+                "vol" => fly::Kind::Vol,
+                "cal" => fly::Kind::Cal,
+                "start" => fly::Kind::Start,
+                _ => fly::Kind::Quick,
+            });
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -4229,6 +4861,7 @@ fn main() {
         load_pins();
         fly::init(GetModuleHandleW(null()));
         thread::spawn(fly::load_apps);
+        unread::spawn_probe(); // WeChat's own window is the only place its unread state exists (unread.rs)
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
@@ -4393,11 +5026,20 @@ mod tests {
     #[test]
     fn system_group_is_as_wide_as_it_draws() {
         use super::*;
+        // the same slots paint() draws at, whichever bar this is (the dock scales the whole group up)
+        let group = |bat: bool| rs(SYS_LANG + SYS_VOL + SYS_END + if bat { SYS_BAT } else { 0 });
         BAT.set((-1, false)); // a desktop: no battery in the group
-        assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END);
+        WIFI.set(70); // on wifi: the icon has its slot
+        INET.set(true);
+        assert_eq!(sys_w(), group(false) + rs(SYS_WIFI));
         BAT.set((80, false));
-        assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END);
+        assert_eq!(sys_w(), group(true) + rs(SYS_WIFI));
         BAT.set((-1, false));
+        // a cable draws no icon at all, so its slot goes away instead of leaving a hole in the pill
+        WIFI.set(-1);
+        assert_eq!(sys_w(), group(false));
+        INET.set(false);
+        assert_eq!(sys_w(), group(false) + rs(SYS_WIFI)); // offline keeps the crossed-out icon
     }
 
     #[test]
@@ -4432,15 +5074,11 @@ mod tests {
     }
 
     #[test]
-    fn slots_follow_the_hidden_buttons_and_start() {
-        use super::{SEARCH, TASKVIEW, slot_key};
-        let row = |lead: &[i32], first, corner| (0..4).map(|i| slot_key(i, lead, first, corner)).collect::<Vec<_>>();
-        assert_eq!(row(&[SEARCH, TASKVIEW], false, false), [SEARCH, TASKVIEW, 0, 1]);
-        assert_eq!(row(&[SEARCH, TASKVIEW], true, false), [0, SEARCH, TASKVIEW, 1]);
-        assert_eq!(row(&[SEARCH, TASKVIEW], true, true), [SEARCH, TASKVIEW, 1, 2]); // Start in the corner
-        assert_eq!(row(&[TASKVIEW], false, false), [TASKVIEW, 0, 1, 2]);
-        assert_eq!(row(&[], true, false), [0, 1, 2, 3]);
-        assert_eq!(row(&[], false, true), [1, 2, 3, 4]);
+    fn slots_follow_start() {
+        use super::slot_key;
+        let row = |corner| (0..4).map(|i| slot_key(i, corner)).collect::<Vec<_>>();
+        assert_eq!(row(false), [0, 1, 2, 3]); // slot 0 is Start
+        assert_eq!(row(true), [1, 2, 3, 4]); // Start in the corner: the row starts at button 1
     }
 
     #[test]
@@ -4454,12 +5092,15 @@ mod tests {
     }
     #[test]
     fn drag_accepts_gaps_and_edges_without_targeting_start() {
-        assert_eq!(super::drag_slot(208, 100, 40, 4, 5, 400, 1), Some(1));
-        assert_eq!(super::drag_slot(232, 100, 40, 4, 5, 400, 1), Some(2));
-        assert_eq!(super::drag_slot(399, 100, 40, 4, 5, 400, 1), Some(4));
-        assert_eq!(super::drag_slot(400, 100, 40, 4, 5, 400, 1), None);
-        // search and Task View before Start: the first button after Start is three slots in
-        assert_eq!(super::drag_slot(100 + 3 * 44, 100, 40, 4, 5, 400, 2), Some(1));
+        // 5 buttons of 40 px and a 4 px gap from x0 = 100; slot 0 is Start and is never a drop target
+        assert_eq!(super::drag_slot(100, 100, 40, 4, 5, 400, 0), Some(1));
+        assert_eq!(super::drag_slot(208, 100, 40, 4, 5, 400, 0), Some(2));
+        assert_eq!(super::drag_slot(399, 100, 40, 4, 5, 400, 0), Some(4)); // clamped to the last button
+        assert_eq!(super::drag_slot(400, 100, 40, 4, 5, 400, 0), None); // past the buttons
+        assert_eq!(super::drag_slot(98, 100, 40, 4, 5, 400, 0), None); // before them
+        // Start in the corner: the row's first slot holds button 1
+        assert_eq!(super::drag_slot(100, 100, 40, 4, 5, 400, 1), Some(1));
+        assert_eq!(super::drag_slot(300, 100, 40, 4, 5, 400, 1), Some(4));
     }
     #[test]
     fn network_icon_state() {
@@ -4562,15 +5203,6 @@ mod restore_rect_tests {
 }
 
 #[cfg(test)]
-mod pill_tests {
-    #[test]
-    fn the_pill_shows_the_end_of_a_long_query() {
-        assert_eq!(super::pill_text("paint"), "paint|");
-        assert_eq!(super::pill_text("abcdefghijklmnopqrstuvwxyz"), "klmnopqrstuvwxyz|");
-    }
-}
-
-#[cfg(test)]
 mod monitor_tests {
     use super::*;
 
@@ -4583,5 +5215,191 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+// ---------- the Start orb ----------
+
+/// The Windows 7 Start orb: a wet blue glass ball with the four-coloured flag on it. It is written into the bar's DIB
+/// pixel by pixel, because it is the one piece of the bar that needs its own alpha — its hover glow is translucent, and
+/// GDI leaves the alpha byte alone.
+///
+/// Ball, flag and specular are opaque, so they go in *before* paint() turns the DIB into a layered image: they come out
+/// as content on the glass, like any icon. `cov` is anti-aliased against what is already in the buffer.
+unsafe fn start_orb(bits: *mut u32, w: i32, h: i32, cx: i32, cy: i32, r: f32, hot: f32, press: f32, phase: f32) {
+    if r < 3.0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+    let dim = 1.0 - 0.10 * press; // a press sinks the glass a little
+    let orb = Orb { dim, hot, phase };
+    let (x0, x1) = ((cx as f32 - r).max(0.0) as i32, ((cx as f32 + r).min(w as f32 - 1.0)) as i32);
+    let (y0, y1) = ((cy as f32 - r).max(0.0) as i32, ((cy as f32 + r).min(h as f32 - 1.0)) as i32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            // 2x2 supersamples: the rim, the flag's edges and the cross between its panes all want them
+            let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0, 0.0, 0.0);
+            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                let (u, v) = ((x as f32 + ox - cx as f32) / r, (y as f32 + oy - cy as f32) / r);
+                let d = (u * u + v * v).sqrt();
+                let cov = ((1.0 - d) * r + 0.5).clamp(0.0, 1.0); // anti-aliased rim
+                if cov <= 0.0 {
+                    continue;
+                }
+                let c = orb.pixel(u, v, d);
+                sr += c.0 * cov;
+                sg += c.1 * cov;
+                sb += c.2 * cov;
+                sa += cov;
+            }
+            if sa <= 0.0 {
+                continue;
+            }
+            let i = (y * w + x) as usize;
+            let dst = px[i];
+            // premultiplied "over" the finished image: the orb is opaque, so its edge only has to be anti-aliased
+            let a = (sa / 4.0).min(1.0);
+            let keep = 1.0 - a;
+            let da = ((dst >> 24) & 255) as f32;
+            let ch = |s: u32| ((dst >> s) & 255) as f32 * keep;
+            let (rr, gg, bb) = (sr / sa * a, sg / sa * a, sb / sa * a);
+            px[i] = ((a * 255.0 + da * keep).min(255.0) as u32) << 24
+                | ((rr + ch(16)).min(255.0) as u32) << 16
+                | ((gg + ch(8)).min(255.0) as u32) << 8
+                | (bb + ch(0)).min(255.0) as u32;
+        }
+    }
+}
+
+/// The orb's glass, flag and specular at one point of its unit circle (`u`, `v` in -1..1, `d` their length).
+struct Orb {
+    dim: f32,
+    hot: f32,
+    phase: f32, // seconds: drives the water's slow wave
+}
+
+impl Orb {
+    /// The flag leans over the ball: a shear and a small tilt, the way the orb's flag sits on the glass.
+    const EX: (f32, f32) = (0.46, 0.09); // its "right", in ball units
+    const EY: (f32, f32) = (-0.06, 0.37); // its "down"
+    const AT: (f32, f32) = (-0.02, 0.00); // the flag's middle
+
+    fn pixel(&self, u: f32, v: f32, d: f32) -> (f32, f32, f32) {
+        // the glass: bright toward the top left, deep navy toward the rim, darker still at the very edge
+        let lit = (-(u * 0.60 + v * 0.80)).clamp(-1.0, 1.0); // 1 = toward the top left
+        let mut c = mix3((16.0, 78.0, 158.0), (202.0, 234.0, 253.0), 0.22 + 0.72 * lit);
+        c = mix3(c, (226.0, 243.0, 255.0), lit.max(0.0).powf(1.7) * 0.38); // the broad sheen of the lit half
+        c = mix3(c, (5.0, 26.0, 60.0), d.powf(4.0) * 0.55 * (1.0 - 0.75 * lit.max(0.0))); // the far side only
+        // the water: the ball is half full, its surface drifting like a slow wave (paint() advances the phase)
+        let surface = -0.03 + 0.02 * self.hot + 0.05 * (u * 2.3 + self.phase).sin() + 0.022 * (u * 3.7 - self.phase * 1.6).sin();
+        let wet = v > surface;
+        if wet {
+            let depth = ((v - surface) / (1.3 - surface)).clamp(0.0, 1.0);
+            let water = mix3((104.0, 198.0, 236.0), (6.0, 56.0, 116.0), depth.powf(0.7));
+            c = mix3(c, water, 0.87);
+            let crest = (1.0 - (v - surface).abs() * 16.0).clamp(0.0, 1.0); // the thin bright line of the surface
+            c = mix3(c, (214.0, 244.0, 255.0), crest * 0.7);
+            let lit_water = (1.0 - (v - surface - 0.10).abs() * 7.0).clamp(0.0, 1.0); // and the shallow water it lights
+            c = mix3(c, (120.0, 212.0, 244.0), lit_water * 0.35);
+        }
+        // the four panes light the glass around themselves: the squares glow, the ball adds no halo of its own
+        let emit = 0.15 + 0.6 * self.hot;
+        for (fu, fv, col) in [
+            (-0.52f32, -0.52f32, (242.0f32, 76.0f32, 30.0f32)),
+            (0.52, -0.52, (126.0, 190.0, 0.0)),
+            (-0.52, 0.52, (0.0, 168.0, 242.0)),
+            (0.52, 0.52, (255.0, 188.0, 0.0)),
+        ] {
+            let (pu, pv) = (Self::AT.0 + fu * Self::EX.0 + fv * Self::EY.0, Self::AT.1 + fu * Self::EX.1 + fv * Self::EY.1);
+            let (du, dv) = (u - pu, v - pv);
+            let q = (du * du + dv * dv).sqrt();
+            let k = (1.0 - q / 0.72).max(0.0);
+            c = mix3(c, col, k * k * emit);
+        }
+        // the flag, over the glass: (u, v) mapped back into the flag's own -1..1 grid
+        let (det, (dx, dy)) = (Self::EX.0 * Self::EY.1 - Self::EX.1 * Self::EY.0, (u - Self::AT.0, v - Self::AT.1));
+        let (fu, fv) = ((dx * Self::EY.1 - dy * Self::EY.0) / det, (dy * Self::EX.0 - dx * Self::EX.1) / det);
+        let mut on_flag = false;
+        if d < 0.94 && fu.abs() <= 1.0 && fv.abs() <= 1.0 {
+            let gap = 0.045; // the cross between the four panes
+            let pane = match (fu >= gap, fv >= gap) {
+                (false, false) if fu < -gap && fv < -gap => Some((242.0, 76.0, 30.0)),  // red, top left
+                (true, false) if fu > gap && fv < -gap => Some((126.0, 190.0, 0.0)),   // green, top right
+                (false, true) if fu < -gap && fv > gap => Some((0.0, 168.0, 242.0)),   // blue, bottom left
+                (true, true) if fu > gap && fv > gap => Some((255.0, 188.0, 0.0)),     // yellow, bottom right
+                _ => None,
+            };
+            if let Some((pr, pg, pb)) = pane {
+                // the flag lies under the same glass: it dims a little where the ball darkens, and every pane is a
+                // shade lighter at its top edge than at its foot (the real flag is lit from above)
+                let grad = 1.12 - 0.24 * ((fv + 1.0) * 0.5);
+                let shade = (0.84 + 0.16 * lit).clamp(0.6, 1.0) * (1.0 - 0.18 * d * d) * if wet { 0.94 } else { 1.0 } * grad;
+                c = mix3(c, ((pr * shade).min(255.0), (pg * shade).min(255.0), (pb * shade).min(255.0)), 0.96);
+                on_flag = true;
+            }
+        }
+        // the wet gloss: a crescent hugging the rim where the glass faces the light (top left), not a flat wash
+        let facing = ((u * 0.52 + v * 0.60) / 0.795).clamp(0.0, 1.0);
+        let gloss = facing.powf(1.8) * 0.75 * if on_flag { 0.22 } else { 1.0 };
+        c = mix3(c, (250.0, 253.0, 255.0), gloss * (0.9 + 0.1 * self.hot));
+        // the bounce of light along the bottom rim, kept to the middle: the corners stay dark
+        if v > 0.05 {
+            let ring = 1.0 - ((d - 0.91).abs() * 20.0).min(1.0); // a thin bright arc just inside the rim
+            c = mix3(c, (150.0, 205.0, 245.0), ring * (v - 0.05).min(0.9) * (1.0 - u.abs()).max(0.0) * 0.45);
+        }
+        // the dark outline that makes it a ball and not a disc: only on the side away from the light, the lit rim
+        // keeps the crescent above
+        if d > 0.86 {
+            let edge = ((d - 0.86) / 0.14).min(1.0);
+            c = mix3(c, (3.0, 16.0, 38.0), edge * 0.9 * (1.0 - lit.max(0.0)));
+        }
+        (c.0 * self.dim, c.1 * self.dim, c.2 * self.dim)
+    }
+}
+
+fn mix3(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+}
+
+/// The light a tray icon throws when its app has something unread: warm, wide, and (after the 130/180 ms glide of
+/// `hv`) still. Written into the premultiplied layered image like `start_glow`, so it lifts the frost instead of
+/// painting a mark on it. It follows the pill's own outline (`capsule_cover`), so no light ever leaks onto the desktop
+/// next to it. No badge, no colour block, no blinking: an app that would flash its icon just glows.
+unsafe fn aura(bits: *mut u32, w: i32, winh: i32, lift: i32, cx: i32, cy: i32, r: f32, t: f32, pill: (f32, f32, f32)) {
+    if t <= 0.02 || r < 3.0 {
+        return;
+    }
+    let reach = r * 2.2;
+    let peak = 0.28 * t.min(1.0); // 28 % at its brightest: a visible halo, still far from a solid spot
+    let (x0, x1) = (((cx as f32 - reach) as i32).max(0), ((cx as f32 + reach) as i32).min(w - 1));
+    let (y0, y1) = (((cy as f32 - reach) as i32 + lift).max(0), ((cy as f32 + reach) as i32 + lift).min(winh - 1));
+    let (fl, fr, fh) = pill;
+    let px = std::slice::from_raw_parts_mut(bits, (w * winh) as usize);
+    for y in y0..=y1 {
+        let wy = y - lift; // back into the bar's own coordinates (the slot spans the bar, the buffer the whole window)
+        for x in x0..=x1 {
+            let (dx, dy) = (x as f32 + 0.5 - cx as f32, wy as f32 + 0.5 - cy as f32);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < r {
+                continue; // behind the icon: its own pixels stay what they are
+            }
+            let u = (1.0 - (d - r) / (reach - r)).max(0.0); // 1 at the icon's rim, 0 where the light ends
+            // the pill's outline: a glow beyond its edge would sit on the desktop, not on the glass
+            let a = (u * u * peak * capsule_cover(x as f32 + 0.5, wy as f32 + 0.5, fl, fr, fh)).clamp(0.0, 1.0);
+            if a < 0.004 {
+                continue;
+            }
+            let i = (y * w + x) as usize;
+            let dst = px[i];
+            let da = ((dst >> 24) & 255) as f32 / 255.0;
+            let keep = 1.0 - a;
+            let ch = |s: u32| ((dst >> s) & 255) as f32 * keep; // the buffer is premultiplied
+            let out_a = (a + da * keep).min(1.0);
+            px[i] = ((out_a * 255.0) as u32) << 24
+                | ((1.00 * 255.0 * a + ch(16)).min(255.0) as u32) << 16 // a little sun: warm, not red
+                | ((0.93 * 255.0 * a + ch(8)).min(255.0) as u32) << 8
+                | ((0.78 * 255.0 * a + ch(0)).min(255.0) as u32);
+        }
     }
 }

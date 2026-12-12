@@ -15,6 +15,7 @@ pub mod desktop;
 pub mod dpi;
 pub mod eco;
 pub mod fg;
+pub mod iconfont;
 pub mod journal;
 pub mod launch;
 pub mod mem;

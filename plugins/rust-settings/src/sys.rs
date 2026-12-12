@@ -2,8 +2,9 @@
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::*, System::Registry::*, UI::WindowsAndMessaging::*};
 
+/// A `...W` buffer; icon codepoints are translated where the bundled icon font is the one in use (Windows 7).
 pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+    winrust_common::iconfont::wide(s)
 }
 
 pub fn dword(root: HKEY, key: &str, name: &str) -> Option<u32> {

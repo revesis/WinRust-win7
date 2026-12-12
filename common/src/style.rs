@@ -6,52 +6,35 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
 
+/// The only UI style: the floating Aero-glass Dock we designed (the former 7 styles are gone).
+/// `style.txt` is kept for compatibility with settings / saved looks, but its value no longer selects anything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
-    Normal,
-    Terminal, // monospace, green on black, square corners
-    Dock,     // the bar is a floating pill in the middle
-    Tiling,   // a thin status strip at the top, windows side by side
-    Road,     // "White road": light ivory, faint triangles in the background
-    Ruby,     // deep ruby, a smooth glossy gradient
-    Win98,    // BETA: classic grey, navy accent, square corners, Tahoma
-    Win7,     // BETA: Aero-like glass blue
+    Dock,
 }
 
-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
+pub const ALL: [Style; 1] = [Style::Dock];
 
 impl Style {
     pub fn name(self) -> &'static str {
-        match self {
-            Style::Normal => "normal",
-            Style::Terminal => "terminal",
-            Style::Dock => "dock",
-            Style::Tiling => "tiling",
-            Style::Road => "road",
-            Style::Ruby => "ruby",
-            Style::Win98 => "win98",
-            Style::Win7 => "win7",
-        }
+        "dock"
     }
-    /// Unknown or empty text (no file yet, a hand edit) is the normal style.
-    pub fn parse(s: &str) -> Style {
-        ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Style::Normal)
+    pub fn parse(_s: &str) -> Style {
+        Style::Dock
     }
-    /// Square corners everywhere.
-    // only the terminal keeps the monospace, square look; tiling uses the same sans and rounded shapes as the rest
+    /// Rounded corners everywhere.
     pub fn square(self) -> bool {
-        matches!(self, Style::Terminal | Style::Win98)
+        false
     }
-    /// Still unfinished: the menu marks it with a red BETA.
     pub fn beta(self) -> bool {
-        matches!(self, Style::Win98 | Style::Win7)
+        false
     }
     pub fn mono(self) -> bool {
-        self == Style::Terminal
+        false
     }
-    /// Dark text on a light background.
+    /// Dark text on a light background: the frosted dock is a light surface, so everything drawn on it is ink.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98)
+        true
     }
 }
 
@@ -66,8 +49,8 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn store(s: Style) {
-    CUR.store(ALL.iter().position(|&v| v == s).unwrap_or(0) as u8, Relaxed);
+fn store(_s: Style) {
+    CUR.store(0, Relaxed);
     READ_AT.store(now_ms(), Relaxed);
 }
 
@@ -84,7 +67,7 @@ pub fn style() -> Style {
     if CUR.load(Relaxed) == u8::MAX || now_ms().saturating_sub(READ_AT.load(Relaxed)) > 1000 {
         reload();
     }
-    ALL[CUR.load(Relaxed) as usize % ALL.len()]
+    ALL[0]
 }
 
 /// Switches this process, writes the choice and tells the other WinRust windows to repaint in it.
@@ -270,33 +253,20 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-/// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 8] = [
-    // normal: graphite with the Apple system blue
-    Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
-    // terminal: green on black
-    Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
-    // dock: midnight ink with indigo
-    Pal { bg: rgb(17, 18, 25), line: rgb(40, 42, 56), hover: rgb(29, 31, 42), active: rgb(37, 40, 54), accent: rgb(124, 134, 255), text: rgb(240, 241, 246), dim: rgb(138, 142, 160) },
-    // tiling: dark with amber
-    Pal { bg: rgb(16, 17, 20), line: rgb(38, 40, 46), hover: rgb(27, 29, 34), active: rgb(35, 37, 43), accent: rgb(245, 182, 82), text: rgb(224, 226, 231), dim: rgb(120, 125, 138) },
-    // white road: warm ivory with gold
-    Pal { bg: rgb(247, 245, 240), line: rgb(226, 220, 207), hover: rgb(238, 233, 222), active: rgb(232, 225, 210), accent: rgb(176, 134, 52), text: rgb(28, 26, 22), dim: rgb(124, 117, 104) },
-    // ruby: deep garnet surfaces, a bright ruby accent, warm rose-white text
-    Pal { bg: rgb(26, 7, 13), line: rgb(72, 22, 36), hover: rgb(46, 13, 24), active: rgb(60, 17, 31), accent: rgb(232, 52, 84), text: rgb(252, 238, 241), dim: rgb(178, 126, 139) },
-    // win98: button-face grey, navy title colour
-    Pal { bg: rgb(192, 192, 192), line: rgb(128, 128, 128), hover: rgb(212, 208, 200), active: rgb(160, 160, 160), accent: rgb(0, 0, 128), text: rgb(0, 0, 0), dim: rgb(64, 64, 64) },
-    // win7: Aero glass blue
-    Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
+/// The one palette: a light frosted-glass surface, ink text and one restrained indigo accent. The dock's own glass is
+/// drawn by topbar's paint(); these are the colours of everything drawn on it and of the panels that belong to it
+/// (tooltips, flyouts, menus), so they have to read on white: no near-white text, no near-black slabs.
+pub const PALS: [Pal; 1] = [
+    Pal { bg: rgb(248, 249, 253), line: rgb(198, 205, 219), hover: rgb(234, 238, 247), active: rgb(222, 228, 241), accent: rgb(60, 92, 230), text: rgb(28, 31, 40), dim: rgb(112, 119, 136) },
 ];
 
-/// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
-pub const GOOD: u32 = rgb(48, 209, 88);
-pub const WARN: u32 = rgb(255, 214, 10);
-pub const BAD: u32 = rgb(255, 69, 58);
+/// Status colours shared by every style (the light-mode system green, amber and red: they sit on white here).
+pub const GOOD: u32 = rgb(18, 145, 82);
+pub const WARN: u32 = rgb(190, 133, 12);
+pub const BAD: u32 = rgb(203, 51, 44);
 
 pub fn pal() -> &'static Pal {
-    let base = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
+    let base = &PALS[0];
     let Some(o) = custom_colors() else { return base };
     // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
     static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
@@ -478,7 +448,7 @@ pub fn reset_all() {
     set_align_left(false);
     set_start_left(false);
     set_alttab_per_monitor(false);
-    Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
+    Theme { name: String::new(), style: Style::Dock, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
 /// A raised surface (a card, a tile): pure white on the light style, a step up from the background on the dark ones.
@@ -488,7 +458,7 @@ pub fn card() -> u32 {
 
 /// Text and glyphs drawn on an accent fill.
 pub fn on_accent() -> u32 {
-    if style().light() || style() == Style::Ruby { rgb(255, 255, 255) } else { pal().bg }
+    pal().bg
 }
 
 /// `a` moved toward `b` by `t` (0..1), per channel.
@@ -500,74 +470,9 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-/// The White road background over `r`: faceted ivory triangles, a few of them traced in gold.
-/// Does nothing in the other styles. Needs GDI+ started (GdiplusStartup) by the program.
-pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
-    use windows_sys::Win32::Graphics::GdiPlus::*;
-    let ruby = style() == Style::Ruby;
-    if !style().light() && !ruby {
-        return;
-    }
-    let mut g: *mut GpGraphics = std::ptr::null_mut();
-    if unsafe { GdipCreateFromHDC(dc, &mut g) } != 0 || g.is_null() {
-        return;
-    }
-    let argb = |c: u32, a: f32| ((a.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
-    if ruby {
-        // smooth: a vertical ruby gradient (lighter on top, near-black garnet below) and a soft gloss over the upper third
-        let (x, y, w, h) = (r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1));
-        unsafe {
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            let mut br: *mut GpLineGradient = std::ptr::null_mut();
-            GdipCreateLineBrushI(&Point { X: x, Y: y }, &Point { X: x, Y: y + h }, argb(mix(pal().bg, rgb(150, 18, 42), 0.62), 1.0), argb(mix(pal().bg, rgb(0, 0, 0), 0.25), 1.0), WrapModeTileFlipXY, &mut br);
-            GdipFillRectangleI(g, br as *mut GpBrush, x, y, w, h);
-            GdipDeleteBrush(br as *mut GpBrush);
-            let gh = (h / 3).max(1);
-            GdipCreateLineBrushI(&Point { X: x, Y: y }, &Point { X: x, Y: y + gh }, argb(rgb(255, 255, 255), 0.09), argb(rgb(255, 255, 255), 0.0), WrapModeTileFlipXY, &mut br);
-            GdipFillRectangleI(g, br as *mut GpBrush, x, y, w, gh);
-            GdipDeleteBrush(br as *mut GpBrush);
-            GdipDeleteGraphics(g);
-        }
-        return;
-    }
-    let (x0, y0, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-    let s = 58.0 * scale.max(0.5);
-    let (cols, rows) = ((w / s) as i32 + 2, (h / (s * 0.866)) as i32 + 2);
-    // a lattice of equilateral-ish triangles; each vertex nudged by a hash so the facets look cut by hand
-    let pt = |i: i32, j: i32| {
-        let (hx, hy) = (hash(i, j, 1) - 0.5, hash(i, j, 2) - 0.5);
-        let off = if j & 1 == 1 { s * 0.5 } else { 0.0 };
-        PointF { X: x0 + i as f32 * s - off + hx * s * 0.34, Y: y0 + j as f32 * s * 0.866 + hy * s * 0.3 - s * 0.4 }
-    };
-    let gold = pal().accent;
-    unsafe {
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        let mut br: *mut GpSolidFill = std::ptr::null_mut();
-        GdipCreateSolidFill(0, &mut br);
-        let mut pen: *mut GpPen = std::ptr::null_mut();
-        GdipCreatePen1(0, 1.0, UnitPixel, &mut pen);
-        for j in 0..rows {
-            for i in 0..cols {
-                let (a, b, c, d) = if j & 1 == 0 { (pt(i, j), pt(i + 1, j), pt(i, j + 1), pt(i + 1, j + 1)) } else { (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i + 2, j + 1)) };
-                for (k, tri) in [[a, b, c], [b, d, c]].iter().enumerate() {
-                    let v = hash(i, j, 3 + k as u32);
-                    // light from the top left: most facets near white, some a touch warmer or greyer
-                    let shade = if v < 0.5 { mix(pal().bg, rgb(255, 255, 255), 0.25 + v) } else { mix(pal().bg, rgb(226, 214, 190), (v - 0.5) * 0.45) };
-                    GdipSetSolidFillColor(br, argb(shade, 1.0));
-                    GdipFillPolygon(g, br as *mut GpBrush, tri.as_ptr(), 3, FillModeAlternate);
-                    // facet edges: a hairline of white; one triangle in nine traced in gold
-                    let (edge, wd) = if hash(i, j, 7 + k as u32) > 0.84 { (argb(gold, 0.6), 1.0 * scale) } else { (argb(rgb(255, 255, 255), 0.7), 0.6) };
-                    GdipSetPenColor(pen, edge);
-                    GdipSetPenWidth(pen, wd);
-                    GdipDrawPolygon(g, pen, tri.as_ptr(), 3);
-                }
-            }
-        }
-        GdipDeletePen(pen);
-        GdipDeleteBrush(br as *mut GpBrush);
-        GdipDeleteGraphics(g);
-    }
-}
+/// The glass Dock has no painted backdrop: Aero supplies the blur. Other styles drew faceted or
+/// gradient backgrounds here; they are gone. Kept as a no-op so the callers still compile.
+pub unsafe fn backdrop(_dc: windows_sys::Win32::Graphics::Gdi::HDC, _r: windows_sys::Win32::Foundation::RECT, _scale: f32) {}
 
 /// 0..1 from a lattice point (stable between paints).
 fn hash(i: i32, j: i32, salt: u32) -> f32 {
@@ -588,33 +493,40 @@ pub fn sans_face() -> &'static str {
     F.get_or_init(|| if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" })
 }
 
-/// The UI font of the current style.
+/// The UI font of the (only) style.
 pub fn ui_face() -> &'static str {
-    match style() {
-        s if s.mono() => "Consolas",
-        Style::Win98 => "Tahoma",
-        _ => sans_face(),
-    }
+    sans_face()
 }
 
-/// The icon font: Segoe Fluent Icons (Windows 11, same code points) or Segoe MDL2 Assets.
-pub fn icon_face() -> &'static str {
-    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| if font_file("SegoeIcons.ttf") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
+/// True when Windows has one of the Segoe icon fonts (Segoe Fluent Icons on 11, Segoe MDL2 Assets on 10).
+pub(crate) fn has_segoe_icons() -> bool {
+    font_file("SegoeIcons.ttf") || font_file("segmdl2.ttf")
 }
+
+/// The Segoe icon font of this Windows: Fluent Icons (Windows 11, the same code points as MDL2) where installed.
+pub fn segoe_icon_face() -> &'static str {
+    if font_file("SegoeIcons.ttf") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+}
+
+/// The icon font: Segoe Fluent Icons / Segoe MDL2 Assets where Windows has them, else the bundled Lucide subset, which
+/// `iconfont` loads privately (Windows 7 has neither Segoe font, and every icon drew as an empty box there).
+pub fn icon_face() -> &'static str {
+    crate::iconfont::face()
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_junk_is_normal() {
+    fn names_round_trip_and_junk_is_dock() {
         for s in ALL {
             assert_eq!(Style::parse(s.name()), s);
         }
-        assert_eq!(Style::parse(" Tiling\r\n"), Style::Tiling);
-        assert_eq!(Style::parse(""), Style::Normal);
-        assert_eq!(Style::parse("neon"), Style::Normal);
+        assert_eq!(Style::parse(" Tiling\r\n"), Style::Dock);
+        assert_eq!(Style::parse(""), Style::Dock);
+        assert_eq!(Style::parse("neon"), Style::Dock);
         assert_eq!(PALS.len(), ALL.len());
     }
 
@@ -630,10 +542,10 @@ mod tests {
         let mut c = [u32::MAX; 7];
         c[0] = rgb(1, 2, 3);
         c[4] = rgb(250, 128, 0);
-        let t = Theme { name: "Ночь\tтест".into(), style: Style::Ruby, colors: c, opacity: 70 };
+        let t = Theme { name: "Ночь\tтест".into(), style: Style::Dock, colors: c, opacity: 70 };
         let back = Theme::parse(&t.line()).unwrap();
         assert_eq!(back.name, "Ночь тест");
-        assert_eq!((back.style, back.colors, back.opacity), (Style::Ruby, c, 70));
+        assert_eq!((back.style, back.colors, back.opacity), (Style::Dock, c, 70));
         assert_eq!(Theme::parse("a\tnormal\t5\t").unwrap().opacity, 30);
         assert!(Theme::parse("").is_none() && Theme::parse("x\tnormal").is_none());
         let mut one = [u32::MAX; 7];

@@ -67,7 +67,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                         if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (n == "onedrive.exe" && hide_onedrive()) {
                             return; // the system's own icons are drawn by the bar itself
                         }
-                        t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
+                        t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string(), alert: false });
                         t.len() - 1
                     }
                 };
@@ -149,6 +149,10 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         let c = &*(lp as *const Cds);
         if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                InvalidateRect(bar, null(), 0); // a new icon or tip shows at once, not on the next mouse move
+            }
             second::invalidate(); // the icons kept on the other monitors' bars
             return 1;
         }

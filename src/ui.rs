@@ -6,7 +6,7 @@ use crate::*;
 // One back buffer per paint: GDI+ for the anti-aliased shapes, then GDI (ClearType) for text on top.
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+    winrust_common::iconfont::wide(s) // icon codepoints translated where the bundled icon font is in use
 }
 
 /// COLORREF (0x00BBGGRR) + alpha -> GDI+ ARGB.
