@@ -40,7 +40,7 @@ use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
         Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
-        System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile, STGM},
+        System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, STGM},
         UI::Shell::{IShellLinkW, ShellLink},
     },
     core::{Interface, PCWSTR},
@@ -467,26 +467,24 @@ fn lens_cell(lens: Option<&Lens>, r: RECT) -> RECT {
     RECT { left: cx - hw + dx, top: r.top, right: cx + hw + dx, bottom: r.bottom }
 }
 
-/// Where an element `width` wide is drawn: the lens's push plus the room its own swelling needs, so two swollen
-/// neighbours (CHS and the speaker, say) move apart instead of growing into each other.
-fn lens_place(lens: Option<&Lens>, x: i32, width: i32) -> i32 {
-    let Some(l) = lens else { return x };
-    let s = l.m(x as f32);
-    let push = l.dst_of(x as f32).round() as i32 + ((width as f32) * (s - 1.0) * 0.5).round() as i32 * if (x as f32) >= l.c { 1 } else { -1 };
-    push
+/// Where an element `width` wide is drawn: the lens's image of its middle, and nothing else. The room its swelling
+/// needs is already in that image (see `lens_span`): an element that added half its own growth on the far side of the
+/// pointer jumped by that growth the instant the pointer crossed it, which is what made the tray, the speaker and the
+/// clock snap as the mouse slid along the dock.
+fn lens_place(lens: Option<&Lens>, x: i32, _width: i32) -> i32 {
+    lens.map_or(x, |l| l.dst_of(x as f32).round() as i32)
 }
 
-/// Where an element `width` wide sits under the lens, and how wide it is drawn: its centre is the lens's image of the
-/// element's own centre, it grows around that, and it is kept inside the screen (the clock at the far right grows inward
-/// instead of running off it).
+/// Where an element `width` wide sits under the lens, and how wide it is drawn: the lens's image of its two edges. The
+/// edge an element ends on is the edge its neighbour starts on, so the row stays exactly edge to edge: no gap, no
+/// overlap, and nothing to jump when the pointer passes an element (the old `own` term, added to the far side of the
+/// pointer, made every cell of the right end move by its own growth at the instant the pointer crossed it). Kept inside
+/// the screen, so the clock at the far right grows inward instead of running off it.
 fn lens_span(lens: Option<&Lens>, x: i32, width: i32, win: i32) -> (i32, i32) {
     let Some(l) = lens else { return (x, width) };
-    let (c, cw) = (x as f32 + width as f32 / 2.0, width as f32);
-    let s = l.m(c);
-    let own = cw * (s - 1.0) * 0.5 * if c >= l.c { 1.0 } else { -1.0 }; // the room the element's own swelling needs
-    let wider = (cw * s).round().max(1.0) as i32;
-    let mid = l.dst_of(c) + own;
-    let left = ((mid - wider as f32 / 2.0) as i32).min((win - wider).max(0)).max(0);
+    let (l0, r0) = (l.dst_of(x as f32), l.dst_of((x + width) as f32));
+    let wider = ((r0 - l0).round() as i32).max(1);
+    let left = (l0.round() as i32).min((win - wider).max(0)).max(0);
     (left, wider)
 }
 
@@ -507,24 +505,8 @@ unsafe fn lens_label(dc: HDC, s: &str, rest: RECT, c: u32, lens: Option<&Lens>, 
 unsafe fn lens_begin(dc: HDC, lens: Option<&Lens>, rect: RECT) -> bool {
     let x = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
-    let s = lens_scale(lens, x);
-    // sub-pixel: text and glyphs move smoothly, not in one-pixel steps (the icons are drawn at whole pixels anyway)
-    let mut push = lens.map_or(0.0, |l| {
-        let c = x as f32;
-        let own = (rect.right - rect.left) as f32 * (s - 1.0) * 0.5 * if c >= l.c { 1.0 } else { -1.0 };
-        l.dst_of(c) - c + own
-    });
-    if s > 1.0 {
-        // keep the swollen element inside the screen: at the display's edge no label may end up cut in half either
-        let half = (rect.right - rect.left) as f32 * 0.5 * s;
-        let mid = x as f32 + push;
-        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
-        if mid - half < 0.0 {
-            push += half - mid;
-        } else if mid + half > sw {
-            push -= mid + half - sw;
-        }
-    }
+    let (mid, s) = lens.map_or((x as f32, 1.0), |l| label_geometry(l, rect.left, rect.right, GetSystemMetrics(SM_CXSCREEN)));
+    let push = mid - x as f32;
     if (s - 1.0).abs() < 0.01 && push == 0.0 {
         return false;
     }
@@ -3173,6 +3155,19 @@ fn capsule_cover(x: f32, y: f32, left: f32, right: f32, h: f32) -> f32 {
 
 /// The dock's capsule in window coordinates: from the pill's left padding to its right one. The window itself stays a
 /// fixed width (place() and the work area depend on it), and the part the content does not reach stays see-through.
+/// Subpixel centre and scale shared by label rendering and the glass behind the clock.
+fn label_geometry(lens: &Lens, left: i32, right: i32, screen: i32) -> (f32, f32) {
+    let scale = lens.m(((left + right) / 2) as f32);
+    let mid = (lens.dst_of(left as f32) + lens.dst_of(right as f32)) * 0.5;
+    let half = (right - left) as f32 * scale * 0.5;
+    (mid.min(screen as f32 - half).max(half), scale)
+}
+
+fn clock_edge(lens: &Lens, left: i32, right: i32, screen: i32) -> i32 {
+    let (mid, scale) = label_geometry(lens, left, right, screen);
+    (mid + (right - left) as f32 * scale * 0.5).ceil() as i32
+}
+
 /// The pill as drawn without the lens: used by the lens's own "is the pointer on the pill?" test.
 fn pill_span_rest(w: i32) -> (i32, i32) {
     let l = layout(w);
@@ -3189,14 +3184,9 @@ unsafe fn pill_span(w: i32) -> (i32, i32) {
             // only the left end needs room: the Start orb swells by up to a/2 on each side, and the glass must be there
             let pad_l = (icon_px() as f32 * lens.a * 0.5) as i32 + sc(10);
             left = left.min(l.start_x.min(l.x0) - pad_l);
-            // the clock at the right end swells under the same lens: the glass grows with it, or a magnified label would
-            // be drawn past the capsule's end and land on the desktop. The edge is where lens_begin puts the label: the
-            // lens image of its centre, plus the room its own swelling needs, plus its grown half width.
-            let (mid, cw) = ((l.clock.0 + l.clock.1) as f32 / 2.0, (l.clock.1 - l.clock.0) as f32);
-            let s = lens.m(mid);
-            let own = cw * (s - 1.0) * 0.5 * if mid >= lens.c { 1.0 } else { -1.0 };
-            let edge = lens.dst_of(mid) + own + cw * s * 0.5;
-            right = right.max((edge as i32 + sc(12)).min(w));
+            // Keep the glass aligned with the rendered clock even as the pointer crosses its centre.
+            let edge = clock_edge(&lens, l.clock.0, l.clock.1, w);
+            right = right.max((edge + sc(10)).min(w));
         }
     }
     let (left, right) = (left.max(0), right.min(w));
@@ -3716,8 +3706,11 @@ unsafe fn paint(hwnd: HWND) {
     }
     ICON_RECTS.replace(drawn);
 
-    // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+    // Follow the lens between the apps and tray, but keep the hairline one pixel wide.
+    let divider = l.apps.0 - sc(5);
+    let dx = lens_at(lens.as_ref(), divider);
+    let half = (sc(9) as f32 * lens_scale(lens.as_ref(), divider)).round() as i32;
+    fill(dc, RECT { left: dx, top: mid - half, right: dx + 1, bottom: mid + half }, pal().line, 0);
 
     m_app = t0.elapsed().as_micros() as u64;
     // tray apps
@@ -3732,13 +3725,12 @@ unsafe fn paint(hwnd: HWND) {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
             let x = l.apps.0 + i as i32 * tray_pitch();
-            // the tray icons sit in the same row as the app icons and swell with the same lens: grown upward from the
-            // pill's foot, so the glass never cuts them off at the bottom
+            // Centre tray icons beside the chevron at rest, then grow upward from their resting baseline.
             let (tx, tw) = lens_span(lens.as_ref(), x, tray_pitch(), cr.right);
             let k2 = tw as f32 / tray_pitch().max(1) as f32;
             let cxt = tx + tw / 2;
             let size = (tray_icon() as f32 * k2) as i32;
-            let ty = bot - sc(8) - size;
+            let ty = mid + tray_icon() / 2 - size;
             let t = hv(AURA + i as i32, ti.alert); // the light rises when the app has something unread, and goes the same way
             if t > 0.02 {
                 AURAS.with_borrow_mut(|v| v.push((cxt, ty + size / 2, size as f32 / 2.0 + sc(1) as f32, t)));
@@ -5711,5 +5703,48 @@ unsafe fn aura(bits: *mut u32, w: i32, winh: i32, lift: i32, cx: i32, cy: i32, r
                 | ((0.93 * 255.0 * a + ch(8)).min(255.0) as u32) << 8
                 | ((0.78 * 255.0 * a + ch(0)).min(255.0) as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+
+    fn lens_at(c: i32) -> Lens {
+        Lens { c: c as f32, r: 166.0, a: DOCK_GROW, k: 1.0 }
+    }
+
+    /// The pointer sliding along the dock must move the right end's cells smoothly. A cell that teleported by its own
+    /// growth at the instant the pointer crossed it is what read as a jump (39 px for a tray slot, ~100 px for the clock).
+    #[test]
+    fn the_right_end_never_jumps() {
+        // a tray slot, the speaker, and the clock's cell (the widest one, so the biggest jump before)
+        let cells = [(1000, 60), (1120, 47), (1214, 150)];
+        let mut worst = 0;
+        for p in 900..1300 {
+            for &(x, w) in &cells {
+                let here = lens_span(Some(&lens_at(p)), x, w, 1920).0;
+                let next = lens_span(Some(&lens_at(p + 1)), x, w, 1920).0;
+                worst = worst.max((next - here).abs());
+            }
+        }
+        assert!(worst <= 3, "a cell of the right end moved {worst} px for a 1 px move of the pointer");
+    }
+
+    #[test]
+    fn clock_background_moves_smoothly_across_centre() {
+        let edge = |p| clock_edge(&lens_at(p), 1160, 1260, 1920).max(1260);
+        for p in 1100..1320 {
+            assert!((edge(p + 1) - edge(p)).abs() <= 3, "clock edge jumped at {p}");
+        }
+    }
+
+    /// And the cells stay edge to edge: neighbours share the edge between them, so no gap opens as the lens swells them.
+    #[test]
+    fn the_row_stays_edge_to_edge() {
+        let lens = lens_at(1150);
+        let (x, w) = lens_span(Some(&lens), 1120, 47, 1920);
+        let (nx, _) = lens_span(Some(&lens), 1167, 47, 1920);
+        assert!((x + w - nx).abs() <= 1, "{x}+{w} vs {nx}");
     }
 }

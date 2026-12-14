@@ -105,7 +105,7 @@ fn phy_name(t: i32) -> &'static str {
     }
 }
 
-static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
+static APPS: Mutex<Vec<(String, Vec<u16>, String)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path, the exe's name as a second name to search by)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 // The app list starts under the store banner, or in its place (#352).
@@ -200,7 +200,7 @@ fn day_month(d: i32, m: i32) -> String {
 
 /// Background: collects the Start menu shortcuts once.
 pub fn load_apps() {
-    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
+    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>, String)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
             if p.is_dir() && depth < 4 {
@@ -208,7 +208,7 @@ pub fn load_apps() {
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 if !name.to_lowercase().contains("uninstall") {
-                    out.push((name, wide(&p.to_string_lossy())));
+                    out.push((name, wide(&p.to_string_lossy()), String::new()));
                 }
             }
         }
@@ -224,7 +224,7 @@ pub fn load_apps() {
     for (name, id) in apps_folder() {
         let ok = id.contains('!') || id.to_lowercase().ends_with(".exe") || id.starts_with("Microsoft.Windows."); // apps, not docs / web links
         if ok && !have.contains(&name.to_lowercase()) && !name.to_lowercase().contains("uninstall") {
-            v.push((name, wide(&format!(r"shell:AppsFolder\{id}"))));
+            v.push((name, wide(&format!(r"shell:AppsFolder\{id}")), String::new()));
         }
     }
     // the classic panels Windows' own search finds and neither list above has (#307)
@@ -236,16 +236,42 @@ pub fn load_apps() {
         (t!("Сетевые подключения", "Network Connections", ja: "ネットワーク接続", pt: "Conexões de Rede", zh: "网络连接"), "ncpa.cpl"),
         (t!("Свойства системы", "System Properties", ja: "システムのプロパティ", pt: "Propriedades do Sistema", zh: "系统属性"), "sysdm.cpl"),
     ] {
-        v.push((name.to_string(), wide(&format!(r"{sys}\System32\{file}"))));
+        v.push((name.to_string(), wide(&format!(r"{sys}\System32\{file}")), String::new()));
     }
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    // the name of the exe a shortcut starts, as one more name to search by (a browser shortcut called "Supermium" answers
+    // to "chrome" too). Each .lnk is read for it once: what the previous open found is kept, so a re-read is rare.
+    let known: std::collections::HashMap<Vec<u16>, String> = APPS.lock().unwrap().iter().filter(|a| !a.2.is_empty()).map(|a| (a.1.clone(), a.2.clone())).collect();
+    let mut com = false;
+    for a in &mut v {
+        if let Some(x) = known.get(&a.1) {
+            a.2 = x.clone();
+        } else if wstr(&a.1).to_lowercase().ends_with(".lnk") {
+            if !com {
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }; // IShellLink needs COM on this thread
+                com = true;
+            }
+            a.2 = unsafe { alias_of(&a.0, &a.1) };
+        }
+    }
+    if com {
+        unsafe { CoUninitialize() };
+    }
     // a row for every Start menu folder with several apps in it (#273): "group:<folder>" opens and closes it
     let mut count = std::collections::BTreeMap::<String, u32>::new();
     v.iter().filter_map(|a| group_of(&wstr(&a.1)).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
-    v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id) }));
+    v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id, String::new()) }));
     v.sort_by_key(|a| a.0.to_lowercase());
     *APPS.lock().unwrap() = v;
+}
+
+/// The name a shortcut's exe goes by, lower-case ("chrome" for Supermium's chrome.exe, "devenv" for Visual Studio); ""
+/// when the shortcut starts no file of its own (a Store app) or that name is the label already.
+unsafe fn alias_of(name: &str, path: &[u16]) -> String {
+    let target = lnk_target(path); // lower-case, "" when it has none
+    let stem = std::path::Path::new(&target).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    if stem.is_empty() || stem.eq_ignore_ascii_case(name) { String::new() } else { stem }
 }
 
 const GROUP: &str = "group:";
@@ -442,7 +468,7 @@ fn find_loose_exes(hw: HWND) {
                 continue;
             }
             let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
+            apps.push((name, w, String::new()));
             added = true;
         }
         drop(apps);
@@ -467,7 +493,7 @@ fn filtered() -> Vec<usize> {
                 apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
                     let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
                     let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
-                    apps.push((name, w));
+                    apps.push((name, w, String::new()));
                     apps.len() - 1
                 })
             })
@@ -483,7 +509,11 @@ fn filtered() -> Vec<usize> {
         .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
         .filter_map(|(i, a)| {
             let n = a.0.to_lowercase();
-            let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
+            // the shortcut's exe answers too, one step below a hit on the label itself ("chrome" -> Supermium)
+            let s = score(&n, &q)
+                .or_else(|| score(&a.2, &q).map(|s| s + 1))
+                .or_else(|| score(&n, &fq).map(|s| s + 4))
+                .or_else(|| score(&a.2, &fq).map(|s| s + 5))?;
             Some((s, u32::MAX - uses(&n), i))
         })
         .collect();
@@ -2134,17 +2164,38 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     fill(dc, *rc, if sel { mix(rgb(0, 0, 0), rgb(255, 255, 255), 0.15) } else { mix(rgb(0, 0, 0), rgb(255, 255, 255), 0.09) }, sc(16));
                 }
                 let top = rc.top + sc(8);
-                let folder = wstr(&app.1).starts_with(GROUP);
-                if folder {
-                    SelectObject(dc, f_glyph);
-                    text(dc, "\u{E8B7}", RECT { left: rc.left, top, right: rc.right, bottom: top + icon }, ink, DT_CENTER);
-                } else {
-                    let ic = ICONS.with_borrow_mut(|m| {
-                        *m.entry(app.1.clone()).or_insert_with(|| {
-                            let t = lnk_target(&app.1);
-                            lnk_icon(&app.1, &t)
+                // an app's own icon; a folder row shows the icons of the apps inside, as Windows 11's folder tiles do
+                let icon_of = |p: &Vec<u16>| {
+                    ICONS.with_borrow_mut(|m| {
+                        *m.entry(p.clone()).or_insert_with(|| {
+                            let t = lnk_target(p);
+                            lnk_icon(p, &t)
                         })
-                    });
+                    })
+                };
+                if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
+                    SelectObject(dc, f_glyph);
+                    text(dc, "\u{E8B7}", RECT { left: rc.left, top, right: rc.right, bottom: top + icon }, mix(rgb(0, 0, 0), ink, 0.45), DT_CENTER);
+                    // up to four of them, in the folder's body: 1 centered, 2 side by side, 3 + 1, else 2 × 2
+                    let kids: Vec<&Vec<u16>> = apps.iter().map(|k| &k.1).filter(|p| group_of(&wstr(p)) == Some(g)).take(4).collect();
+                    let m = (icon - sc(4)) / 2;
+                    let x0 = rc.left + (rc.right - rc.left - icon) / 2;
+                    for (n, p) in kids.iter().enumerate() {
+                        let ic = icon_of(p);
+                        if ic.is_null() {
+                            continue;
+                        }
+                        let (x, y) = match kids.len() {
+                            1 => (x0 + (icon - m) / 2, top + (icon - m) / 2),
+                            2 => (x0 + n as i32 * (m + sc(4)), top + (icon - m) / 2),
+                            3 if n < 2 => (x0 + n as i32 * (m + sc(4)), top),
+                            3 => (x0 + (icon - m) / 2, top + m + sc(4)),
+                            _ => (x0 + (n as i32 % 2) * (m + sc(4)), top + (n as i32 / 2) * (m + sc(4))),
+                        };
+                        DrawIconEx(dc, x, y, ic, m, m, 0, null_mut(), DI_NORMAL);
+                    }
+                } else {
+                    let ic = icon_of(&app.1);
                     if !ic.is_null() {
                         DrawIconEx(dc, (rc.left + rc.right - icon) / 2, top, ic, icon, icon, 0, null_mut(), DI_NORMAL);
                     }
