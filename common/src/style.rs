@@ -155,13 +155,14 @@ pub fn set_start_left(on: bool) {
     }
 }
 
-/// Which screen edge the topbar sits on.
+/// Where the topbar sits: on a screen edge, or floating in the middle of the screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Bottom,
     Top,
     Left,
     Right,
+    Middle,
 }
 
 impl Side {
@@ -170,6 +171,7 @@ impl Side {
             "top" => Side::Top,
             "left" => Side::Left,
             "right" => Side::Right,
+            "middle" | "center" | "centre" => Side::Middle,
             _ => Side::Bottom,
         }
     }
@@ -179,6 +181,7 @@ impl Side {
             Side::Top => "top",
             Side::Left => "left",
             Side::Right => "right",
+            Side::Middle => "middle",
         }
     }
 }
@@ -196,10 +199,11 @@ fn side_code(s: Side) -> u8 {
         Side::Left => 1,
         Side::Right => 2,
         Side::Top => 3,
+        Side::Middle => 4,
     }
 }
 
-/// The bar's edge (bottom unless %ProgramData%\WinRust\side.txt names another edge). Re-read once a second.
+/// The bar's edge or "middle" (bottom unless %ProgramData%\WinRust\side.txt names another one). Re-read once a second.
 pub fn side() -> Side {
     if now_ms().saturating_sub(SIDE_AT.load(Relaxed)) > 1000 {
         let s = side_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Side::Bottom, |s| Side::parse(&s));
@@ -210,6 +214,7 @@ pub fn side() -> Side {
         1 => Side::Left,
         2 => Side::Right,
         3 => Side::Top,
+        4 => Side::Middle,
         _ => Side::Bottom,
     }
 }
@@ -560,6 +565,9 @@ mod tests {
         assert_eq!(Side::parse("right"), Side::Right);
         assert_eq!(Side::parse("TOP"), Side::Top);
         assert_eq!(Side::Top.name(), "top");
+        assert_eq!(Side::parse("Middle"), Side::Middle);
+        assert_eq!(Side::parse(" centre "), Side::Middle);
+        assert_eq!(Side::Middle.name(), "middle");
         assert_eq!(Side::parse(""), Side::Bottom);
         assert_eq!(Side::parse("unknown"), Side::Bottom);
     }

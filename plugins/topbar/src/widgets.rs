@@ -92,7 +92,7 @@ pub(crate) fn width() -> i32 {
     }
 }
 
-pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
+pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, win: i32, lens: Option<&Lens>) {
     let t = texts();
     if t.is_empty() || vert() {
         return;
@@ -104,9 +104,16 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
         let w = text_size(dc, f_small, s).0 + 2 * sc(PAD);
         // on the glass dock a widget is a frosted chip, not a dark slab
         let chip = if dock() { glass_boost(0.5) } else { mix(pal().bg, pal().hover, 0.8) };
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, chip, sc(8));
+        // the chip is an element of the row like the icons: it swells with the lens, and its label grows with it
+        let (cx, cw) = lens_span(lens, x, w, win);
+        fill(dc, RECT { left: cx, top: pt, right: cx + cw, bottom: pb }, chip, sc(8));
         SelectObject(dc, f_small);
-        text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
+        let rest = RECT { left: x, top: pt, right: x + w, bottom: pb };
+        let scaled = lens_begin(dc, lens, rest);
+        text(dc, s, rest, pal().text, DT_CENTER);
+        if scaled {
+            lens_end(dc);
+        }
         x += w + sc(GAP);
     }
 }

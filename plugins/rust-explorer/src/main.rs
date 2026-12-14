@@ -104,7 +104,7 @@ fn saved_place() -> Option<(bool, RECT)> {
 /// The bar's actual edge wins over a stale work area left by its previous position.
 fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
     use winrust_common::style::{Side, Style};
-    if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
+    if autohide || (theme == Style::Dock && matches!(side, Side::Bottom | Side::Middle)) { return (0, 0); }
     if side == Side::Top {
         (b.bottom.max(0), 0)
     } else if side == Side::Bottom {
@@ -147,7 +147,8 @@ fn desk_bottom() -> i32 {
     if reserved > 0 { return reserved + ui::sc(4); }
     if top > 0 { return 0; } // a top bar leaves the bottom edge available for desktop icons
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
-    if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
+    let on_bottom = winrust_common::style::side() != winrust_common::style::Side::Middle;
+    if bar_up && on_bottom && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
 }
 const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>

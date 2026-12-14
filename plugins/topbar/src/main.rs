@@ -82,9 +82,19 @@ fn at_top() -> bool {
 fn vert() -> bool {
     matches!(i18n::style::side(), i18n::style::Side::Left | i18n::style::Side::Right)
 }
-/// The floating dock (a pill in the middle of the bottom edge).
+/// The floating dock (a pill in the middle of the bottom edge), or a pill floating in the middle of the screen.
 pub(crate) fn dock() -> bool {
-    i18n::style::side() == i18n::style::Side::Bottom
+    matches!(i18n::style::side(), i18n::style::Side::Bottom | i18n::style::Side::Middle)
+}
+/// The pill floats in the middle of the screen instead of standing on an edge.
+pub(crate) fn middle() -> bool {
+    i18n::style::side() == i18n::style::Side::Middle
+}
+/// The middle pill is not resident: it is summoned with a double Ctrl and put away again (a middle bar that always sat
+/// there would cover whatever is being read or watched).
+static SUMMONED: AtomicBool = AtomicBool::new(false);
+fn summoned() -> bool {
+    SUMMONED.load(Relaxed)
 }
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
@@ -175,7 +185,9 @@ const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our powe
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+Shift+T
-const GIT_BASH: u32 = WM_APP + 21; // posted by the keyboard hook: Ctrl+Alt+T = start a git-bash window
+const OPEN_TERMINAL: u32 = WM_APP + 21; // posted by the keyboard hook: Ctrl+Alt+T = start a terminal window
+const SUMMON: u32 = WM_APP + 22; // posted by the keyboard hook: double Ctrl = show or put away the middle bar
+const DISMISS: u32 = WM_APP + 23; // Esc, a click elsewhere or a fullscreen window puts the summoned middle bar away
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
@@ -464,6 +476,32 @@ fn lens_place(lens: Option<&Lens>, x: i32, width: i32) -> i32 {
     push
 }
 
+/// Where an element `width` wide sits under the lens, and how wide it is drawn: its centre is the lens's image of the
+/// element's own centre, it grows around that, and it is kept inside the screen (the clock at the far right grows inward
+/// instead of running off it).
+fn lens_span(lens: Option<&Lens>, x: i32, width: i32, win: i32) -> (i32, i32) {
+    let Some(l) = lens else { return (x, width) };
+    let (c, cw) = (x as f32 + width as f32 / 2.0, width as f32);
+    let s = l.m(c);
+    let own = cw * (s - 1.0) * 0.5 * if c >= l.c { 1.0 } else { -1.0 }; // the room the element's own swelling needs
+    let wider = (cw * s).round().max(1.0) as i32;
+    let mid = l.dst_of(c) + own;
+    let left = ((mid - wider as f32 / 2.0) as i32).min((win - wider).max(0)).max(0);
+    (left, wider)
+}
+
+/// A label or glyph of the bar's right end (the language, the speaker, the clock) drawn through the lens. The world
+/// transform scales the GDI outlines, so a swollen label stays crisp: GDI+ cannot reach the icon font at all (it is a
+/// private font of this process), and re-hinting a text at every step of the swell would make it snap.
+unsafe fn lens_label(dc: HDC, s: &str, rest: RECT, c: u32, lens: Option<&Lens>, font: HFONT) {
+    SelectObject(dc, font);
+    let scaled = lens_begin(dc, lens, rest);
+    text(dc, s, rest, c, DT_CENTER);
+    if scaled {
+        lens_end(dc);
+    }
+}
+
 /// Text and glyphs are re-rendered at the lens's scale through the world transform: the outlines are scaled, so a
 /// magnified label stays crisp (a stretched bitmap would not).
 unsafe fn lens_begin(dc: HDC, lens: Option<&Lens>, rect: RECT) -> bool {
@@ -540,7 +578,13 @@ unsafe fn gp_text(dc: HDC, s: &str, r: RECT, c: u32, face: &str, px: f32, bold: 
 }
 
 unsafe fn lens_end(dc: HDC) {
-    SetGraphicsMode(dc, GM_COMPATIBLE); // also resets the world transform
+    // GM_COMPATIBLE makes GDI ignore the transform, but GDI+ still reads the one the context keeps: leave it at the
+    // identity, or the next GDI+ text (a fill, a label) would come out scaled a second time
+    let identity = XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 };
+    if SetGraphicsMode(dc, GM_ADVANCED) != 0 {
+        SetWorldTransform(dc, &identity);
+    }
+    SetGraphicsMode(dc, GM_COMPATIBLE);
 }
 
 impl Lens {
@@ -646,9 +690,17 @@ fn clock_w() -> i32 {
 fn clock_cell_w(tw: i32, dw: i32) -> i32 {
     (tw.max(dw) + 2 * sc(CLOCK_PAD)).max(sc(CLOCK_MIN))
 }
-/// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
+/// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, its middle for the middle dock,
+/// or its top in the tiling style).
 unsafe fn bar_top() -> i32 {
-    if at_top() { 0 } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
+    let sh = GetSystemMetrics(SM_CYSCREEN);
+    if at_top() {
+        0
+    } else if middle() {
+        (sh - bar_h()) / 2
+    } else {
+        sh - bar_h() - dock_gap()
+    }
 }
 
 // ---------- taskbar / appbar ----------
@@ -1266,6 +1318,11 @@ unsafe fn place(hwnd: HWND) {
     // place() runs before BAR is stored, so the guard in apply_opacity cannot recognise the main bar yet
     if !dock() {
         apply_opacity(hwnd);
+    }
+    if !middle() {
+        // any other position is resident: a middle bar left summoned must not follow to the edge
+        SUMMONED.store(false, Relaxed);
+        KillTimer(hwnd, 8);
     }
     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let mut ab: APPBARDATA = zeroed();
@@ -2181,13 +2238,17 @@ unsafe fn paint_pill(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
         return; // no touch keyboard: the pill takes no room at all
     }
     let pill = cell(l.pill.0, l.pill.1 - l.pill.0);
+    // the keys are elements of the row like the icons: they swell with the same lens, and the chip behind them follows
+    let lens = lens_now();
+    let win = GetSystemMetrics(SM_CXSCREEN); // the lens only exists on the dock, whose window starts at the screen's left
+    let (px, pw) = lens_span(lens.as_ref(), pill.left, pill.right - pill.left, win);
     // a group of its own on the glass: a lift of the frost, which stays translucent (an opaque fill reads as a white block)
-    fill(dc, pill, if dock() { glass_boost(0.45) } else { mix(pal().bg, pal().hover, 0.6) }, sc(8));
-    SelectObject(dc, f_glyph);
+    fill(dc, RECT { left: px, top: pill.top, right: px + pw, bottom: pill.bottom }, if dock() { glass_boost(0.45) } else { mix(pal().bg, pal().hover, 0.6) }, sc(8));
     for (i, &k) in keys.iter().enumerate() {
-        let rc = cell(l.pill.0 + i as i32 * sc(32), sc(32));
-        glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, "\u{E765}", rc, pal().text, DT_CENTER);
+        let rest = cell(l.pill.0 + i as i32 * sc(32), sc(32));
+        let (x, w) = lens_span(lens.as_ref(), rest.left, rest.right - rest.left, win);
+        glow(dc, k, hot == k, RECT { left: x, top: rest.top, right: x + w, bottom: rest.bottom }, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
+        lens_label(dc, "\u{E765}", rest, pal().text, lens.as_ref(), f_glyph);
     }
 }
 
@@ -2433,6 +2494,12 @@ unsafe fn press_t(key: i32) -> f32 {
 }
 
 /// 0..1 over 260 ms after a taskbar button first appears: new windows pop in instead of snapping into place.
+/// The summoned pill is opening or folding right now. Its icons are cut at the sheet's edge meanwhile, so their pop-in
+/// waits for the end: otherwise the appear animation asks for two more repaints of the whole bar every single frame.
+fn unfolding() -> bool {
+    middle() && sheet() < 1.0
+}
+
 unsafe fn appear(key: isize) -> f32 {
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
@@ -2450,9 +2517,28 @@ unsafe fn appear(key: isize) -> f32 {
 }
 
 /// How far the bar sits below its place: it rises in at start and drops out of the way (and back) when a fullscreen
-/// window takes the screen.
-fn bar_off() -> i32 {
+/// window takes the screen. The summoned middle bar does not travel at all: it opens out of the middle of the screen as a
+/// sheet (see `sheet()`).
+unsafe fn bar_off() -> i32 {
+    if middle() {
+        return 0;
+    }
     ((1.0 - ease(BAR_P.get())) * (win_h() + dock_gap()) as f32) as i32
+}
+
+/// How far the summoned middle pill has opened out of the middle of the screen: 0 = a hairline at the centre, 1 = its
+/// full width. It unfolds sideways (and fades a little) like a thin sheet pulled out of a slot, and folds back into it.
+/// Every other position is there all at once.
+fn sheet() -> f32 {
+    if !middle() {
+        return 1.0;
+    }
+    // TOPBAR_SHEET=0.35: hold the sheet at a fixed opening, for trying the unfold out without a screencast
+    static HELD: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(k) = *HELD.get_or_init(|| std::env::var("TOPBAR_SHEET").ok().and_then(|v| v.parse::<f32>().ok()).map(|v| v.clamp(0.0, 1.0))) {
+        return k;
+    }
+    ease(BAR_P.get()).clamp(0.0, 1.0)
 }
 
 unsafe fn bar_anim(hwnd: HWND) {
@@ -2462,19 +2548,32 @@ unsafe fn bar_anim(hwnd: HWND) {
 
 unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // the summoned middle bar is there only while summoned; auto-hide is the edge bars' business
+    let away = if middle() { !summoned() } else { i18n::style::autohide() && DESK_HIDE.load(Relaxed) };
+    let target = if FULLSCREEN.load(Relaxed) || away { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
-    let p = if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
+    // the summoned pill unfolds and folds slowly enough to read as a sheet of paper; a bar on an edge snaps out of the way
+    let out = if middle() { 340.0 } else { 240.0 };
+    let p_old = p;
+    let p = if p < target { (p + dt / 420.0).min(target) } else { (p - dt / out).max(target) };
     BAR_P.set(p);
+    if p != p_old && middle() {
+        // the sheet opens and folds in its own pixels: the window itself never moves, so nothing else would ask for a
+        // redraw and the animation would sit frozen until some other animation happened to repaint the bar
+        InvalidateRect(hwnd, null(), 0);
+    }
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    let (px, py) = bar_pos();
-    // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
-    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown { 0 } else { SWP_NOZORDER });
+    // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game.
+    // The summoned pill never moves, and SetWindowPos would invalidate it: it only needs the raise when it shows.
+    if shown || !middle() {
+        let (px, py) = bar_pos();
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown { 0 } else { SWP_NOZORDER });
+    }
     if p == target {
         KillTimer(hwnd, 5);
         if p == 0.0 {
@@ -2482,6 +2581,105 @@ unsafe fn bar_step(hwnd: HWND) {
         }
     }
     shadow_follow(hwnd); // the halo moves, hides and re-sizes with the pill (after the bar's own show/hide)
+}
+
+// ---------- the summoned middle bar ----------
+
+thread_local! {
+    static FG_AT_SUMMON: Cell<isize> = const { Cell::new(0) }; // the window in front when it was summoned: another one puts it away
+    static PRESS_DOWN: Cell<bool> = const { Cell::new(false) }; // the left button, as the 40 ms watch last saw it
+}
+
+/// The middle bar is not resident: a double Ctrl brings it up, and a second double Ctrl (or Esc, a click elsewhere,
+/// another window in front) puts it away. Nothing is drawn over the screen while it is away.
+unsafe fn summon_toggle(hwnd: HWND) {
+    if !middle() || FULLSCREEN.load(Relaxed) {
+        return;
+    }
+    if summoned() {
+        put_away(hwnd);
+        return;
+    }
+    SUMMONED.store(true, Relaxed);
+    FG_AT_SUMMON.set(GetForegroundWindow() as isize);
+    PRESS_DOWN.set(GetAsyncKeyState(VK_LBUTTON as i32) < 0);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    bar_anim(hwnd);
+    SetTimer(hwnd, 8, 40, None); // while it is up, a click elsewhere or another window in front is noticed
+}
+
+/// Puts the summoned middle bar away: the sheet folds back into the middle of the screen and is gone.
+unsafe fn put_away(hwnd: HWND) {
+    if !SUMMONED.swap(false, Relaxed) {
+        return;
+    }
+    KillTimer(hwnd, 8);
+    fly::close_now();
+    hide_tip(hwnd);
+    thumbs::hide_preview();
+    bar_anim(hwnd);
+}
+
+/// Is the pointer over the pill? The window spans the whole screen width; only the glass in the middle is the bar.
+unsafe fn over_pill() -> bool {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let (x, w) = bar_x_w();
+    let (pl, pr) = pill_span(w);
+    let top = bar_top();
+    pt.x >= x + pl && pt.x < x + pr && pt.y >= top - dock_lift() && pt.y < top + bar_h() + sc(4)
+}
+
+/// The pointer is over one of the bar's own popups: the live window previews, the folder HUD, a tip. A press there is
+/// the bar's own business - the middle pill must not fold away from under the pointer that is using it.
+unsafe fn over_own_popup() -> bool {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    [thumbs::PVWND.get(), fan::window(), TIPWND.get()].iter().any(|&h| {
+        if h.is_null() || IsWindowVisible(h) == 0 {
+            return false;
+        }
+        let mut r: RECT = zeroed();
+        GetWindowRect(h, &mut r) != 0 && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+    })
+}
+
+/// The window in front is neither ours nor a panel that belongs to the bar (the settings window, the search card).
+unsafe fn foreign_foreground(fg: HWND) -> bool {
+    if fg.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == std::process::id() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
+    !matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "WinRustBarSettings" | "rs_launcher")
+}
+
+/// The 40 ms watch of a summoned pill: another window coming to the front, or a press that lands outside the glass,
+/// puts it away. Its own panels are not "elsewhere".
+unsafe fn summon_watch(hwnd: HWND) {
+    if !summoned() {
+        KillTimer(hwnd, 8);
+        return;
+    }
+    if fly::any_open() || tray_in_use() {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if foreign_foreground(fg) && fg as isize != FG_AT_SUMMON.get() {
+        put_away(hwnd); // another window came to the front: the bar is done here
+        return;
+    }
+    let down = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
+    if !down {
+        PRESS_DOWN.set(false);
+    } else if !PRESS_DOWN.replace(true) && !over_pill() && !over_own_popup() {
+        put_away(hwnd); // a press outside the glass and the bar's own popups belongs to whatever is behind it
+    }
 }
 
 // ---------- the dock's shadow ----------
@@ -2507,12 +2705,17 @@ unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 /// A soft halo under the floating pill, in a window of its own: the bar's own pixels cannot leave its rounded region, and a
 /// drop shadow is what tells the eye the glass floats above the desktop instead of being painted on it.
+/// Takes the halo off the screen. Every way out of `shadow_follow` that is not a drawn pill comes through here: the
+/// window is a layered one of its own, so whatever it last drew stays on the desktop until it is hidden.
+unsafe fn shadow_off(sh: HWND) {
+    if !sh.is_null() && IsWindowVisible(sh) != 0 {
+        ShowWindow(sh, SW_HIDE);
+    }
+}
+
 unsafe fn shadow_follow(bar: HWND) {
     if !dock() {
-        let gone = SHADOW.get(); // a side bar or a bar at the top has no halo: hide the one the dock left behind
-        if !gone.is_null() && IsWindowVisible(gone) != 0 {
-            ShowWindow(gone, SW_HIDE);
-        }
+        shadow_off(SHADOW.get()); // a side bar or a bar at the top has no halo: hide the one the dock left behind
         return;
     }
     let mut sh = SHADOW.get();
@@ -2529,17 +2732,25 @@ unsafe fn shadow_follow(bar: HWND) {
     }
     let mut wr: RECT = zeroed();
     if GetWindowRect(bar, &mut wr) == 0 || IsWindowVisible(bar) == 0 {
+        // the bar is away: the halo must go with it, or it hangs on the desktop as the dot it was drawn for in the last
+        // frame of the fold (see the width test below)
+        shadow_off(sh);
         return;
     }
     let (m, w, winh) = (sc(SHADOW_M), wr.right - wr.left, wr.bottom - wr.top);
     let (h, lift) = (winh - dock_lift(), dock_lift()); // the pill, not the window: the window reaches higher
     if w <= 0 || h <= 0 {
+        shadow_off(sh);
         return;
     }
     // the halo hugs the capsule, not the whole window: the window is wider than the pill it draws
     let (pl, pr) = pill_span(w);
     let (pw, dw, dh) = (pr - pl, pr - pl + 2 * m, h + 2 * m);
-    if pw <= 0 {
+    // A capsule narrower than it is tall is not a pill yet (or no longer one): the summoned middle sheet folded away to a
+    // hairline, and a halo hugged around that hairline is a bright dot in the middle of the screen — the sheet's own
+    // shadow, with its inside left transparent, showing whatever is behind it.
+    if pw < h {
+        shadow_off(sh);
         return;
     }
     let dst = POINT { x: wr.left + pl - m, y: wr.top + lift - m + sc(4) }; // lower: the light comes from above
@@ -2699,7 +2910,14 @@ unsafe fn fs_update(hwnd: HWND) {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let over = if vert() {
         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
+    } else if at_top() {
+        pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0)
+    } else if middle() {
+        // the summoned pill hides only when it is put away: no pointer or desktop rule applies to it
+        true
+    } else {
+        pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0)
+    };
     if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
@@ -2712,6 +2930,7 @@ unsafe fn fs_update(hwnd: HWND) {
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
+            put_away(hwnd); // a game or video never gets the summoned pill over it
         }
         bar_anim(hwnd);
     }
@@ -2746,7 +2965,7 @@ unsafe fn dock_covered() -> bool {
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
     let (x, w) = bar_x_w();
-    let top = GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap();
+    let top = bar_top();
     r.bottom > top && r.right > x && r.left < x + w
 }
 
@@ -2775,6 +2994,9 @@ fn self_heal_switcher() {
 }
 
 unsafe fn keep_in_place(hwnd: HWND) {
+    if middle() && !summoned() {
+        return; // nothing to keep in place: the middle pill is summoned, not resident
+    }
     if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
         return;
     }
@@ -2881,20 +3103,20 @@ const FROST_BLUE: u32 = 12; // a whisper of cold in the white
 pub(crate) fn glass_boost(amount: f32) -> u32 {
     ((amount.clamp(0.0, 1.0) * 255.0) as u32) << 16 // COLORREF: r = 0, g = 0, b = amount
 }
-const GIT_BASH_EXE: &str = r"C:\Git\git-bash.exe";
+const TERMINAL_EXE: &str = r"C:\Git-win7\wt.exe";
 
-/// Ctrl+Alt+T: always open a fresh git-bash in the user's home folder. git-bash.exe is only a launcher that spawns a
-/// mintty and exits, so there is no window to keep: every press gets its own terminal.
-unsafe fn summon_git_bash() {
-    if !PathBuf::from(GIT_BASH_EXE).is_file() {
+/// Ctrl+Alt+T: always open a fresh terminal in the user's home folder. The file is Git for Windows' launcher (copied
+/// there as wt.exe): it spawns a mintty and exits, so there is no window to keep: every press gets its own terminal.
+unsafe fn summon_terminal() {
+    if !PathBuf::from(TERMINAL_EXE).is_file() {
         return;
     }
     if IsUserAnAdmin() != 0 {
         // launch::as_session_user already starts in USERPROFILE; keep the normal-token path when we run as admin
-        let _ = winrust_common::launch::program(GIT_BASH_EXE);
+        let _ = winrust_common::launch::program(TERMINAL_EXE);
     } else {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-        let _ = std::process::Command::new(GIT_BASH_EXE).current_dir(home).spawn();
+        let _ = std::process::Command::new(TERMINAL_EXE).current_dir(home).spawn();
     }
 }
 
@@ -2961,15 +3183,31 @@ unsafe fn pill_span(w: i32) -> (i32, i32) {
     let l = layout(w);
     // left of the group, or the corner Start when that is pinned away from it. The padding is also the only empty spot
     // left to right-click for the bar's own menu, now that the gear button is gone.
-    let (mut left, right) = ((l.start_x.min(l.x0) - sc(12)).max(0), (l.clock.1 + sc(10)).min(w));
+    let (mut left, mut right) = ((l.start_x.min(l.x0) - sc(12)).max(0), (l.clock.1 + sc(10)).min(w));
     if dock() {
         if let Some(lens) = lens_now() {
             // only the left end needs room: the Start orb swells by up to a/2 on each side, and the glass must be there
             let pad_l = (icon_px() as f32 * lens.a * 0.5) as i32 + sc(10);
             left = left.min(l.start_x.min(l.x0) - pad_l);
+            // the clock at the right end swells under the same lens: the glass grows with it, or a magnified label would
+            // be drawn past the capsule's end and land on the desktop. The edge is where lens_begin puts the label: the
+            // lens image of its centre, plus the room its own swelling needs, plus its grown half width.
+            let (mid, cw) = ((l.clock.0 + l.clock.1) as f32 / 2.0, (l.clock.1 - l.clock.0) as f32);
+            let s = lens.m(mid);
+            let own = cw * (s - 1.0) * 0.5 * if mid >= lens.c { 1.0 } else { -1.0 };
+            let edge = lens.dst_of(mid) + own + cw * s * 0.5;
+            right = right.max((edge as i32 + sc(12)).min(w));
         }
     }
-    (left.max(0), right.min(w))
+    let (left, right) = (left.max(0), right.min(w));
+    if middle() {
+        // the summoned pill opens out of the middle of the screen: the glass, the halo, the content and the clickable
+        // ends all follow the same span, so nothing wider than the sheet ever takes a click
+        let c = (left + right) as f32 / 2.0;
+        let half = (right - left) as f32 / 2.0 * sheet();
+        return ((c - half) as i32, (c + half) as i32);
+    }
+    (left, right)
 }
 
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
@@ -3123,7 +3361,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * if unfolding() { 1.0 } else { appear(key) })) as i32;
             if !ic.is_null() {
                 DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
@@ -3282,7 +3520,13 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     fonts
 }
 
+/// How far past the pill's ends a frame still has to be looked at: wide enough for an icon the lens swells out of it.
+const BAND_M: i32 = 48;
+
 unsafe fn paint(hwnd: HWND) {
+    // TOPBAR_PAINTLOG=1: one line per frame (p, sheet, and where the time went), for looking at the animation's pacing
+    let log = std::env::var_os("TOPBAR_PAINTLOG").is_some();
+    let t0 = std::time::Instant::now();
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
@@ -3311,21 +3555,30 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(dc, bmp);
         (dc, bmp, old, null_mut())
     };
+    let t_setup = t0.elapsed();
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     if glass {
-        let br = CreateSolidBrush(GLASS_KEY);
-        FillRect(dc, &cr, br);
-        DeleteObject(br);
+        // The window is the whole screen wide, but only the pill holds anything. The backdrop and the later frost pass
+        // work on the pill's band alone (plus a margin for icons the lens swells past the capsule's ends): the DIB starts
+        // out transparent, so the rest of the window costs nothing to draw and nothing to composite.
+        let (pl, pr) = pill_span(cr.right);
+        let (bl, br2) = ((pl - BAND_M).max(0), (pr + BAND_M).min(cr.right));
+        let band = RECT { left: bl, top: 0, right: br2, bottom: winh };
+        let brush = CreateSolidBrush(GLASS_KEY);
+        FillRect(dc, &band, brush);
+        DeleteObject(brush);
         // GDI blends alpha-bearing icons against the destination alpha: leave it opaque while drawing,
         // then turn the black backdrop into a hole at the end of paint()
-        for p in std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * winh) as usize) {
-            *p |= 0xFF00_0000;
+        let pitch = cr.right as usize;
+        for y in 0..winh as usize {
+            for x in bl as usize..br2 as usize {
+                *bits.cast::<u32>().add(y * pitch + x) |= 0xFF00_0000;
+            }
         }
         // everything below draws in the pill's own coordinates; the window reaches dock_lift() higher for the icons
         SetViewportOrgEx(dc, 0, cap_top, null_mut());
         // a bright lit edge along the straight top of the pill and a soft shade at its foot, which is what makes the
         // slab read as glass; the round ends get their own anti-aliased outline from the alpha below and need neither
-        let (pl, pr) = pill_span(cr.right);
         for (y, c) in [(0, rgb(255, 255, 255)), (h - 1, rgb(206, 214, 229))] {
             let edge = RECT { left: pl + h / 2, top: y, right: pr - h / 2, bottom: y + 1 };
             let br = CreateSolidBrush(c);
@@ -3339,9 +3592,15 @@ unsafe fn paint(hwnd: HWND) {
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
     let mut orb_on = false; // the Start orb was drawn: its water keeps the bar animating
+    let (mut m_app, mut m_pill, mut m_tray) = (0u64, 0u64, 0u64); // TOPBAR_PAINTLOG: where the drawing time went
 
     'horiz: {
 
+    // A summoned pill that is opening or folding draws the glass alone: its content is cut at the sheet's edge anyway,
+    // and the icons, the clock and the tray are most of the frame's cost. The frame that ends the unfold draws them.
+    if unfolding() {
+        break 'horiz;
+    }
     if vert() {
         paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
         break 'horiz;
@@ -3418,7 +3677,7 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, and swells with the lens (see dock_lens)
-            let isz = (icon_px() as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key)) * if dock() { grow } else { 1.0 }) as i32;
+            let isz = (icon_px() as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * if unfolding() { 1.0 } else { appear(key) }) * if dock() { grow } else { 1.0 }) as i32;
             if !ic.is_null() {
                 if dock() {
                     // lifted out of the Dock: upward from a fixed foot, and its place along the row is settled below,
@@ -3460,69 +3719,81 @@ unsafe fn paint(hwnd: HWND) {
     // a hairline between the app buttons and the tray side
     fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
 
+    m_app = t0.elapsed().as_micros() as u64;
     // tray apps
     SelectObject(dc, f_glyph);
     let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
     let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-    chevron(dc, l.apps.0 + tray_pitch() / 2, mid, rs(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    let (chx, chw) = lens_span(lens.as_ref(), l.apps.0, tray_pitch(), cr.right);
+    chevron(dc, chx + chw / 2, mid, (rs(5) as f32 * chw as f32 / tray_pitch().max(1) as f32) as i32, if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
             let x = l.apps.0 + i as i32 * tray_pitch();
-            let cxt = x + tray_pitch() / 2;
-            let grow = 1.0;
+            // the tray icons sit in the same row as the app icons and swell with the same lens: grown upward from the
+            // pill's foot, so the glass never cuts them off at the bottom
+            let (tx, tw) = lens_span(lens.as_ref(), x, tray_pitch(), cr.right);
+            let k2 = tw as f32 / tray_pitch().max(1) as f32;
+            let cxt = tx + tw / 2;
+            let size = (tray_icon() as f32 * k2) as i32;
+            let ty = bot - sc(8) - size;
             let t = hv(AURA + i as i32, ti.alert); // the light rises when the app has something unread, and goes the same way
             if t > 0.02 {
-                AURAS.with_borrow_mut(|v| v.push((cxt, mid, tray_icon() as f32 / 2.0 + sc(1) as f32, t)));
+                AURAS.with_borrow_mut(|v| v.push((cxt, ty + size / 2, size as f32 / 2.0 + sc(1) as f32, t)));
             }
             if !ti.icon.is_null() {
-                let size = (tray_icon() as f32 * grow) as i32;
-                DrawIconEx(dc, cxt - size / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                DrawIconEx(dc, cxt - size / 2, ty, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
             }
         }
     });
 
-    widgets::paint(dc, l.wid.0, top, bot);
+    widgets::paint(dc, l.wid.0, top, bot, cr.right, lens.as_ref());
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_pill(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+    m_pill = t0.elapsed().as_micros() as u64;
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     let tg = hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick) || fly::is_open(fly::Kind::Vol));
-    let x = tb.left + rs(SYS_LANG);
-    SelectObject(dc, f_txt);
-    text(dc, &lang_name(), cell(tb.left, rs(SYS_LANG)), pal().text, DT_CENTER);
-    net_icon(dc, x + wifi_w() / 2, mid, if dock() { sc(22) } else { icon_sc(17) }, f_glyph); // nothing at all on a cable: wifi_w() is 0 then
-    SelectObject(dc, f_glyph);
+    // this group is a row of elements like the app icons, and it goes through the same lens: language, network, speaker,
+    // battery - each one grows around its own centre and pushes its neighbours aside
+    let (lw, ww, vw) = (rs(SYS_LANG), wifi_w(), rs(SYS_VOL));
+    let x = tb.left + lw;
+    lens_label(dc, &lang_name(), cell(tb.left, lw), pal().text, lens.as_ref(), f_txt);
+    let (nx, nw) = lens_span(lens.as_ref(), x, ww, cr.right);
+    net_icon(dc, nx + nw / 2, mid, ((if dock() { sc(22) } else { icon_sc(17) }) as f32 * nw as f32 / ww.max(1) as f32) as i32, f_glyph); // nothing at all on a cable: wifi_w() is 0 then
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
-    let xv = x + wifi_w();
-    text(dc, vg, cell(xv, rs(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    let xv = x + ww;
+    SelectObject(dc, f_glyph);
+    lens_label(dc, vg, cell(xv, vw), if muted { BAD } else { pal().text }, lens.as_ref(), f_glyph);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
-        let x = xv + rs(SYS_VOL);
+        let (bx, bwide) = lens_span(lens.as_ref(), xv + vw, rs(SYS_BAT), cr.right);
+        let k = bwide as f32 / rs(SYS_BAT).max(1) as f32;
         let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
-        let (bw, bh) = (rs(SYS_BAT_W), rs(11));
+        let (bw, bh) = ((rs(SYS_BAT_W) as f32 * k) as i32, (rs(11) as f32 * k) as i32);
         let by = mid - bh / 2;
+        let x = bx;
         fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
         let c = mix(pal().bg, pal().hover, tg);
         fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, c, sc(3));
         let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
         fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
-        SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), rs(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        lens_label(dc, &format!("{pct}%"), cell(x + bw + sc(8), rs(SYS_BAT_PCT)), pal().text, lens.as_ref(), f_txt);
     }
 
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+    m_tray = t0.elapsed().as_micros() as u64;
     let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    lens_label(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, lens.as_ref(), f_bold);
+    lens_label(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), lens.as_ref(), f_small);
     }
 
+    let t_draw = t0.elapsed();
+    let mut t_frost = t_draw;
     if glass {
         // everything drawn above went through GDI, which may still hold it queued: the pixels are read and written
         // directly below, so flush first
@@ -3538,12 +3809,17 @@ unsafe fn paint(hwnd: HWND) {
         let (pl, pr) = pill_span(cr.right);
         let (fl, fr, fh) = (pl as f32, pr as f32, h as f32);
         let lift = cap_top.max(0) as u32;
-        for (i, p) in std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * winh) as usize).iter_mut().enumerate() {
-            let (x, y) = ((i as u32 % w) as f32 + 0.5, (i as u32 / w) as u32);
+        // while a summoned pill is opening out of the middle, everything is cut at the sheet's edge and fades with it
+        let open = sheet();
+        let (bl, br2) = ((pl - BAND_M).max(0) as usize, (pr + BAND_M).min(cr.right) as usize);
+        for row in 0..winh as u32 {
+            for col in bl..br2 {
+                let p = &mut *bits.cast::<u32>().add(row as usize * w as usize + col);
+                let (x, y) = (col as f32 + 0.5, row);
             // the pill's own outline: anti-aliased here, not by a 1-bit window region (#349). Above the pill there is
             // nothing but the lifted icons, so the outline test only applies to the pill itself.
             let cover = if y < lift { 0.0 } else { capsule_cover(x, (y - lift) as f32 + 0.5, fl, fr, fh) };
-            let fade = |v: u32| (v as f32 * cover) as u32;
+            let fade = |v: u32| (v as f32 * cover * open) as u32;
             let (b, g, r) = (*p & 255, (*p >> 8) & 255, (*p >> 16) & 255);
             if r < 12 && g < 12 {
                 // the glass: black is its backdrop and the blue channel lifts it (glass_boost), so a highlight stays
@@ -3559,13 +3835,16 @@ unsafe fn paint(hwnd: HWND) {
             } else {
                 // content: opaque, and *not* masked by the pill's outline. A magnified icon rises above the glass and may
                 // reach past its rounded ends, and the capsule's edge used to fade it there — a swollen icon looked cut
-                // off along the pill's curve. The glass itself keeps its own outline from `cover` above.
-                let a = GLASS_INK;
+                // off along the pill's curve. The glass itself keeps its own outline from `cover` above. While the sheet
+                // is opening it *is* cut: the icons must not hang in the air beside it.
+                let a = (GLASS_INK as f32 * if open < 1.0 { cover } else { 1.0 } * open) as u32;
                 let m = |s: u32| (((*p >> s) & 255) * a) / 255;
                 *p = a << 24 | m(16) << 16 | m(8) << 8 | m(0);
             }
+            }
         }
         GdiFlush();
+        t_frost = t0.elapsed();
         // an app with something unread: a faint warm light behind its tray icon, no badge, no motion after the fade
         AURAS.with_borrow(|v| {
             for &(cx, cy, r, t) in v.iter() {
@@ -3582,6 +3861,14 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
     }
+    if log {
+        use std::io::Write;
+        let t_end = t0.elapsed();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("topbar-paint.log")) {
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            let _ = writeln!(f, "p={:.3} sheet={:.3} setup={} draw={} frost={} out={} total={} app={} pill={} tray={}", BAR_P.get(), sheet(), us(t_setup), us(t_draw), us(t_frost), us(t_end) - us(t_frost), us(t_end), m_app, m_pill, m_tray);
+        }
+    }
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -3594,8 +3881,10 @@ unsafe fn paint(hwnd: HWND) {
     } else {
         KillTimer(hwnd, 4);
     }
-    // the orb's water: a slow frame every 70 ms while it is on screen (not behind a fullscreen app, bar not hidden)
-    if orb_on && !FULLSCREEN.load(Relaxed) && BAR_P.get() > 0.99 {
+    // the orb's water: a slow frame every 70 ms while it is on screen (not behind a fullscreen app, bar not hidden).
+    // The summoned middle pill skips it: it is up only while the user is using it, and re-drawing the whole bar every
+    // 70 ms just to shimmer costs more than the shimmer is worth.
+    if orb_on && !FULLSCREEN.load(Relaxed) && BAR_P.get() > 0.99 && !middle() {
         SetTimer(hwnd, 11, 70, None);
     } else {
         KillTimer(hwnd, 11);
@@ -4495,6 +4784,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // spring-loading: a drag held over a folder pin or a folder tile unfolds it, so the drop can go deeper
         WM_TIMER if wp == 10 => fan::spring(),
+        WM_TIMER if wp == 8 => summon_watch(hwnd), // a summoned pill goes away on a click elsewhere or another window in front
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
@@ -4517,6 +4807,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        SUMMON => summon_toggle(hwnd),
+        DISMISS => put_away(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
@@ -4528,7 +4820,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
-        GIT_BASH => summon_git_bash(),
+        OPEN_TERMINAL => summon_terminal(),
         ALT_UP if wp == 2 => alt_close(),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
@@ -4912,13 +5204,18 @@ fn main() {
         RegisterShellHookWindow(hwnd);
         hide_taskbar();
         place(hwnd);
+        // the middle bar is summoned (double Ctrl) rather than resident, so it starts away instead of sliding in
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, 10, 120, None); // spring-loading: a drag resting on a folder unfolds it
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
-        bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
+        if middle() {
+            ShowWindow(hwnd, SW_HIDE); // away until the first double Ctrl
+        } else {
+            bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
+        }
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
@@ -5235,18 +5532,29 @@ unsafe fn start_orb(bits: *mut u32, w: i32, h: i32, cx: i32, cy: i32, r: f32, ho
     let orb = Orb { dim, hot, phase };
     let (x0, x1) = ((cx as f32 - r).max(0.0) as i32, ((cx as f32 + r).min(w as f32 - 1.0)) as i32);
     let (y0, y1) = ((cy as f32 - r).max(0.0) as i32, ((cy as f32 + r).min(h as f32 - 1.0)) as i32);
+    // the water's two waves depend on u alone: the same sin recurs for every row of a column, so it is worked out once
+    // per column and subsample instead of once per subsample per pixel (that was most of the orb's cost)
+    let cols = (x1 - x0 + 1).max(0) as usize;
+    let mut waves: Vec<(f32, f32)> = Vec::with_capacity(cols * 2);
+    for xi in x0..=x1 {
+        for ox in [0.25f32, 0.75] {
+            let u = (xi as f32 + ox - cx as f32) / r;
+            waves.push(((u * 2.3 + phase).sin(), (u * 3.7 - phase * 1.6).sin()));
+        }
+    }
     for y in y0..=y1 {
         for x in x0..=x1 {
             // 2x2 supersamples: the rim, the flag's edges and the cross between its panes all want them
             let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0, 0.0, 0.0);
-            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+            for (k, (ox, oy)) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().enumerate() {
                 let (u, v) = ((x as f32 + ox - cx as f32) / r, (y as f32 + oy - cy as f32) / r);
                 let d = (u * u + v * v).sqrt();
                 let cov = ((1.0 - d) * r + 0.5).clamp(0.0, 1.0); // anti-aliased rim
                 if cov <= 0.0 {
                     continue;
                 }
-                let c = orb.pixel(u, v, d);
+                let wave = waves[((x - x0) as usize) * 2 + (if k == 0 || k == 2 { 0 } else { 1 })];
+                let c = orb.pixel(u, v, d, wave);
                 sr += c.0 * cov;
                 sg += c.1 * cov;
                 sb += c.2 * cov;
@@ -5284,18 +5592,20 @@ impl Orb {
     const EY: (f32, f32) = (-0.06, 0.37); // its "down"
     const AT: (f32, f32) = (-0.02, 0.00); // the flag's middle
 
-    fn pixel(&self, u: f32, v: f32, d: f32) -> (f32, f32, f32) {
+    fn pixel(&self, u: f32, v: f32, d: f32, wave: (f32, f32)) -> (f32, f32, f32) {
         // the glass: bright toward the top left, deep navy toward the rim, darker still at the very edge
         let lit = (-(u * 0.60 + v * 0.80)).clamp(-1.0, 1.0); // 1 = toward the top left
         let mut c = mix3((16.0, 78.0, 158.0), (202.0, 234.0, 253.0), 0.22 + 0.72 * lit);
-        c = mix3(c, (226.0, 243.0, 255.0), lit.max(0.0).powf(1.7) * 0.38); // the broad sheen of the lit half
-        c = mix3(c, (5.0, 26.0, 60.0), d.powf(4.0) * 0.55 * (1.0 - 0.75 * lit.max(0.0))); // the far side only
+        let l = lit.max(0.0);
+        c = mix3(c, (226.0, 243.0, 255.0), l * l * 0.38); // the broad sheen of the lit half (x^2 for x^1.7: same look, no powf)
+        let d2 = d * d;
+        c = mix3(c, (5.0, 26.0, 60.0), d2 * d2 * 0.55 * (1.0 - 0.75 * l)); // the far side only (d^4)
         // the water: the ball is half full, its surface drifting like a slow wave (paint() advances the phase)
-        let surface = -0.03 + 0.02 * self.hot + 0.05 * (u * 2.3 + self.phase).sin() + 0.022 * (u * 3.7 - self.phase * 1.6).sin();
+        let surface = -0.03 + 0.02 * self.hot + 0.05 * wave.0 + 0.022 * wave.1;
         let wet = v > surface;
         if wet {
             let depth = ((v - surface) / (1.3 - surface)).clamp(0.0, 1.0);
-            let water = mix3((104.0, 198.0, 236.0), (6.0, 56.0, 116.0), depth.powf(0.7));
+            let water = mix3((104.0, 198.0, 236.0), (6.0, 56.0, 116.0), depth.sqrt()); // a gradient: sqrt reads the same
             c = mix3(c, water, 0.87);
             let crest = (1.0 - (v - surface).abs() * 16.0).clamp(0.0, 1.0); // the thin bright line of the surface
             c = mix3(c, (214.0, 244.0, 255.0), crest * 0.7);
@@ -5340,7 +5650,7 @@ impl Orb {
         }
         // the wet gloss: a crescent hugging the rim where the glass faces the light (top left), not a flat wash
         let facing = ((u * 0.52 + v * 0.60) / 0.795).clamp(0.0, 1.0);
-        let gloss = facing.powf(1.8) * 0.75 * if on_flag { 0.22 } else { 1.0 };
+        let gloss = facing * facing * 0.75 * if on_flag { 0.22 } else { 1.0 };
         c = mix3(c, (250.0, 253.0, 255.0), gloss * (0.9 + 0.1 * self.hot));
         // the bounce of light along the bottom rim, kept to the middle: the corners stay dark
         if v > 0.05 {

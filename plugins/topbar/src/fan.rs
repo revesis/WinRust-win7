@@ -156,6 +156,11 @@ pub fn is_open() -> bool {
     FAN.with_borrow(|f| f.is_some())
 }
 
+/// The HUD's window (null while it is closed): a press inside it belongs to the bar, not to whatever is behind it.
+pub fn window() -> HWND {
+    FAN.with_borrow(|f| f.as_ref().map_or(null_mut(), |s| s.hw))
+}
+
 /// The root folder the HUD was opened from (empty when closed).
 pub fn folder() -> String {
     FAN.with_borrow(|f| f.as_ref().map(|s| s.root_folder.clone()).unwrap_or_default())

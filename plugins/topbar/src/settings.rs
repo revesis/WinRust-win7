@@ -114,6 +114,7 @@ pub(crate) fn side_name(s: i18n::style::Side) -> &'static str {
         Top => t!("Сверху", "Top", ja: "上", pt: "Em cima", zh: "顶部"),
         Left => t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧"),
         Right => t!("Справа", "Right", ja: "右", pt: "Direita", zh: "右侧"),
+        Middle => t!("По центру (двойной Ctrl)", "Middle (double Ctrl)", ja: "中央 (Ctrl 2 回)", pt: "No meio (Ctrl duplo)", zh: "屏幕中间（双击 Ctrl）"),
     }
 }
 
@@ -230,7 +231,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v
         }
         2 => {
-            let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
+            let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right, Side::Middle].into_iter().map(|s| (s, side_name(s).to_string())).collect();
             let delays: Vec<_> = [500u32, 1000, 2000, 5000].into_iter().map(|ms| (ms, tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", ms as f32 / 1000.0))).collect();
             let sizes: Vec<_> = (0..3u8).map(|n| (n, size_name(n).to_string())).collect();
             let icons: Vec<_> = [50u8, 60, 70, 80, 90, 100].into_iter().map(|v| (v, pct(v))).collect();

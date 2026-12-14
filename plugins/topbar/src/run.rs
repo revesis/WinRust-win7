@@ -2,6 +2,55 @@
 use super::*;
 
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+thread_local! { static CTRL_TAPS: Cell<CtrlTaps> = const { Cell::new(CtrlTaps::new()) }; }
+
+/// Double Ctrl summons the middle bar: two *lone* Ctrl taps in a row. Any other key in between (Ctrl+C, Ctrl+V,
+/// Ctrl+Shift) clears the state, so no shortcut ever ends up summoning the bar. The two taps must be close together.
+#[derive(Clone, Copy)]
+pub(crate) struct CtrlTaps {
+    tap: bool,   // the last Ctrl press was a lone tap
+    clean: bool, // nothing else was pressed while this Ctrl is down
+    taken: bool, // this Ctrl press was ours: its release must go too
+    down_at: u64, // when this Ctrl went down, ms
+    up_at: u64,  // when that lone tap came up, ms
+}
+
+/// How long a Ctrl press may last and still count as a tap (a held Ctrl is a drag or a menu, not a tap).
+const TAP_MS: u64 = 250;
+/// The longest pause between the two taps.
+const DOUBLE_MS: u64 = 400;
+
+impl CtrlTaps {
+    const fn new() -> CtrlTaps {
+        CtrlTaps { tap: false, clean: false, taken: false, down_at: 0, up_at: 0 }
+    }
+    /// A Ctrl press: true when it is the second lone tap, i.e. the bar comes up now.
+    fn press(&mut self, chord: bool, now: u64) -> bool {
+        let was_tap = std::mem::replace(&mut self.tap, false);
+        self.clean = !chord; // a Ctrl held with Alt/Shift/Win (or a mouse button) is a chord, never a lone tap
+        self.down_at = now;
+        let double = was_tap && !chord && self.up_at != 0 && now.saturating_sub(self.up_at) <= DOUBLE_MS;
+        self.taken = double;
+        double
+    }
+    /// A Ctrl release: true when the caller must swallow it (the press was taken).
+    fn release(&mut self, now: u64) -> bool {
+        let taken = std::mem::replace(&mut self.taken, false);
+        let clean = std::mem::replace(&mut self.clean, false);
+        if taken {
+            return true;
+        }
+        // a tap is short: a Ctrl held through a drag or a menu must never count as one
+        self.tap = clean && now.saturating_sub(self.down_at) <= TAP_MS;
+        self.up_at = now;
+        false
+    }
+    /// Any other key: a chord, not a tap.
+    fn other(&mut self) {
+        self.tap = false;
+        self.clean = false;
+    }
+}
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
 /// TOPBAR_KEYLOG=1 makes the hook write every key it sees to %TEMP%\topbar-keys.log: the keys a shortcut takes
@@ -109,14 +158,42 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-            // Ctrl+Alt+T summons git-bash, Ctrl+Alt+Shift+T runs the same tiling action as the bar settings window.
+            // Double Ctrl: the middle bar comes up, or goes away again. Only two lone Ctrl taps count - any other key in
+            // between (Ctrl+C, Ctrl+V, Ctrl+Shift) clears the state, so no shortcut ever ends up summoning the bar. The
+            // first tap passes through untouched (a lone Ctrl does nothing), the second is swallowed: it must not reach
+            // the app behind.
+            if matches!(k.vkCode as u16, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
+                // a mouse button down means Ctrl+click, not a tap to type with
+                let chord = held(VK_MENU) || held(VK_SHIFT) || held(VK_LWIN) || held(VK_RWIN) || held(VK_LBUTTON) || held(VK_RBUTTON);
+                let (double, swallow) = CTRL_TAPS.with(|c| {
+                    let mut taps = c.get();
+                    let double = down0 && taps.press(chord, now_ms());
+                    let swallow = !down0 && taps.release(now_ms());
+                    c.set(taps);
+                    (double, swallow)
+                });
+                if swallow {
+                    return 1;
+                }
+                if double && middle() {
+                    PostMessageW(BAR.load(Relaxed) as HWND, SUMMON, 0, 0);
+                    return 1;
+                }
+            } else if down0 {
+                CTRL_TAPS.with(|c| {
+                    let mut taps = c.get();
+                    taps.other();
+                    c.set(taps);
+                });
+            }
+            // Ctrl+Alt+T opens a terminal, Ctrl+Alt+Shift+T runs the same tiling action as the bar settings window.
             if k.vkCode == b'T' as u32 {
                 if !down0 {
                     if TILE_KEY_DOWN.swap(false, Relaxed) { return 1; }
                 } else if held(VK_CONTROL) && held(VK_MENU) && !held(VK_LWIN) && !held(VK_RWIN) {
                     let shift = held(VK_SHIFT);
                     if !TILE_KEY_DOWN.swap(true, Relaxed) {
-                        PostMessageW(BAR.load(Relaxed) as HWND, if shift { TILE_WINDOWS } else { GIT_BASH }, 0, 0);
+                        PostMessageW(BAR.load(Relaxed) as HWND, if shift { TILE_WINDOWS } else { OPEN_TERMINAL }, 0, 0);
                     }
                     return 1;
                 }
@@ -248,6 +325,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     PostMessageW(bar, ALT_UP, 0, 0);
                 }
             }
+            // Esc puts the summoned middle bar away; its own panels (Start, the flyouts) keep Esc themselves, and the
+            // app behind gets it back as soon as the bar is gone
+            if middle() && crate::summoned() && !fly::any_open() && k.vkCode == VK_ESCAPE as u32 && down0 {
+                PostMessageW(BAR.load(Relaxed) as HWND, DISMISS, 0, 0);
+                return 1;
+            }
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
                 if down {
                     // A modifier held *before* the Win press is not a key down the hook still sees: Ctrl+Win (or Alt/Win,
@@ -277,7 +360,39 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
 
 #[cfg(test)]
 mod tests {
-    use super::stuck_win;
+    use super::{stuck_win, CtrlTaps};
+
+    #[test]
+    fn two_lone_ctrl_taps_summon_and_its_release_is_swallowed() {
+        let mut t = CtrlTaps::new();
+        assert!(!t.press(false, 1000));
+        assert!(!t.release(1050));
+        assert!(t.press(false, 1200)); // the second lone tap: the bar comes up
+        assert!(t.release(1250)); // and its release goes with it
+        assert!(!t.press(false, 1300)); // a third tap starts over
+    }
+
+    #[test]
+    fn a_key_between_the_taps_is_a_shortcut_not_a_summon() {
+        let mut t = CtrlTaps::new();
+        assert!(!t.press(false, 1000));
+        t.other(); // the C of a Ctrl+C
+        assert!(!t.release(1100));
+        assert!(!t.press(false, 1200));
+        // and a slow pair is not a double tap either
+        let mut t = CtrlTaps::new();
+        assert!(!t.press(false, 1000));
+        assert!(!t.release(1100));
+        assert!(!t.press(false, 1700));
+    }
+
+    #[test]
+    fn a_ctrl_chord_never_counts_as_a_tap() {
+        let mut t = CtrlTaps::new();
+        assert!(!t.press(true, 1000)); // Ctrl+Shift held
+        assert!(!t.release(1100));
+        assert!(!t.press(false, 1200)); // the press before was a chord, not a lone tap
+    }
 
     #[test]
     fn only_a_released_win_key_is_stuck() {
