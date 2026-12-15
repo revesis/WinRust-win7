@@ -2696,6 +2696,10 @@ unsafe fn shadow_off(sh: HWND) {
 }
 
 unsafe fn shadow_follow(bar: HWND) {
+    shadow_follow_span(bar, None);
+}
+
+unsafe fn shadow_follow_span(bar: HWND, span: Option<(i32, i32)>) {
     if !dock() {
         shadow_off(SHADOW.get()); // a side bar or a bar at the top has no halo: hide the one the dock left behind
         return;
@@ -2725,8 +2729,8 @@ unsafe fn shadow_follow(bar: HWND) {
         shadow_off(sh);
         return;
     }
-    // the halo hugs the capsule, not the whole window: the window is wider than the pill it draws
-    let (pl, pr) = pill_span(w);
+    // During paint, follow the capsule actually submitted to UpdateLayeredWindow.
+    let (pl, pr) = span.unwrap_or_else(|| pill_span(w));
     let (pw, dw, dh) = (pr - pl, pr - pl + 2 * m, h + 2 * m);
     // A capsule narrower than it is tall is not a pill yet (or no longer one): the summoned middle sheet folded away to a
     // hairline, and a halo hugged around that hairline is a bright dot in the middle of the screen — the sheet's own
@@ -3069,7 +3073,6 @@ pub(crate) unsafe fn bring(w: HWND) {
     }
 }
 
-pub(crate) const GLASS_KEY: u32 = 0x00000000; // COLORREF: pure black is the transparent backdrop of the glass pill
 // What the frost reads as over an ordinary desktop: a highlight fades in from this, never from the black key —
 // a fill that starts at black passes through the key while it fades and flashes a dark box on the way in and out.
 const GLASS_INK: u32 = 0xEE; // alpha of everything drawn over the frost (icons, text, highlights)
@@ -3175,17 +3178,21 @@ fn pill_span_rest(w: i32) -> (i32, i32) {
 }
 
 unsafe fn pill_span(w: i32) -> (i32, i32) {
+    pill_span_for(w, lens_now().as_ref())
+}
+
+unsafe fn pill_span_for(w: i32, lens: Option<&Lens>) -> (i32, i32) {
     let l = layout(w);
     // left of the group, or the corner Start when that is pinned away from it. The padding is also the only empty spot
     // left to right-click for the bar's own menu, now that the gear button is gone.
     let (mut left, mut right) = ((l.start_x.min(l.x0) - sc(12)).max(0), (l.clock.1 + sc(10)).min(w));
     if dock() {
-        if let Some(lens) = lens_now() {
+        if let Some(lens) = lens {
             // only the left end needs room: the Start orb swells by up to a/2 on each side, and the glass must be there
             let pad_l = (icon_px() as f32 * lens.a * 0.5) as i32 + sc(10);
             left = left.min(l.start_x.min(l.x0) - pad_l);
             // Keep the glass aligned with the rendered clock even as the pointer crosses its centre.
-            let edge = clock_edge(&lens, l.clock.0, l.clock.1, w);
+            let edge = clock_edge(lens, l.clock.0, l.clock.1, w);
             right = right.max((edge + sc(10)).min(w));
         }
     }
@@ -3546,23 +3553,23 @@ unsafe fn paint(hwnd: HWND) {
         (dc, bmp, old, null_mut())
     };
     let t_setup = t0.elapsed();
+    // Freeze the lens for this frame. If the clock retreats between passes, a narrower
+    // frost pass would leave an opaque black strip at the end of the original band.
+    let lens = lens_now();
+    let (pl, pr) = if glass { pill_span_for(cr.right, lens.as_ref()) } else { (0, cr.right) };
+    let (bl, br2) = ((pl - BAND_M).max(0) as usize, (pr + BAND_M).min(cr.right) as usize);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     if glass {
         // The window is the whole screen wide, but only the pill holds anything. The backdrop and the later frost pass
         // work on the pill's band alone (plus a margin for icons the lens swells past the capsule's ends): the DIB starts
         // out transparent, so the rest of the window costs nothing to draw and nothing to composite.
-        let (pl, pr) = pill_span(cr.right);
-        let (bl, br2) = ((pl - BAND_M).max(0), (pr + BAND_M).min(cr.right));
-        let band = RECT { left: bl, top: 0, right: br2, bottom: winh };
-        let brush = CreateSolidBrush(GLASS_KEY);
-        FillRect(dc, &band, brush);
-        DeleteObject(brush);
+
         // GDI blends alpha-bearing icons against the destination alpha: leave it opaque while drawing,
         // then turn the black backdrop into a hole at the end of paint()
         let pitch = cr.right as usize;
         for y in 0..winh as usize {
-            for x in bl as usize..br2 as usize {
-                *bits.cast::<u32>().add(y * pitch + x) |= 0xFF00_0000;
+            for x in bl..br2 {
+                *bits.cast::<u32>().add(y * pitch + x) = 0xFF00_0000;
             }
         }
         // everything below draws in the pill's own coordinates; the window reaches dock_lift() higher for the icons
@@ -3601,7 +3608,6 @@ unsafe fn paint(hwnd: HWND) {
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     let hot = HOT.get();
-    let lens = lens_now(); // the pointer's magnifier over the pill (dock only)
     if std::env::var_os("TOPBAR_LENS_DEBUG").is_some() {
         let mut p: POINT = zeroed();
         GetCursorPos(&mut p);
@@ -3798,12 +3804,10 @@ unsafe fn paint(hwnd: HWND) {
         // the settings' transparency slider drives the frost itself: the dock has no window alpha of its own
         let op = (i18n::style::bar_opacity() as u32).clamp(30, 100);
         let (top, bot) = (FROST_TOP * op / 100, FROST_BOT * op / 100);
-        let (pl, pr) = pill_span(cr.right);
         let (fl, fr, fh) = (pl as f32, pr as f32, h as f32);
         let lift = cap_top.max(0) as u32;
         // while a summoned pill is opening out of the middle, everything is cut at the sheet's edge and fades with it
         let open = sheet();
-        let (bl, br2) = ((pl - BAND_M).max(0) as usize, (pr + BAND_M).min(cr.right) as usize);
         for row in 0..winh as u32 {
             for col in bl..br2 {
                 let p = &mut *bits.cast::<u32>().add(row as usize * w as usize + col);
@@ -3866,7 +3870,7 @@ unsafe fn paint(hwnd: HWND) {
     DeleteObject(bmp);
     DeleteDC(dc);
     if glass {
-        shadow_follow(hwnd); // the halo follows the capsule, which moves with the clock and the tray
+        shadow_follow_span(hwnd, Some((pl, pr)));
     }
     if BUSY.get() {
         SetTimer(hwnd, 4, 16, None); // next animation frame
