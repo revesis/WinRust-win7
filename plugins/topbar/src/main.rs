@@ -1031,6 +1031,60 @@ unsafe fn show_tip(s: String, cx: i32) {
 // ---------- Alt+Tab switcher: a grid of the open windows with live previews, most recently used first (#92) ----------
 
 const SW_CLIP_TIMER: usize = 9;
+const SW_PEEK_TIMER: usize = 10;
+
+thread_local! {
+    static SW_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
+    static SW_PEEK: Cell<Option<(HWND, isize)>> = const { Cell::new(None) };
+}
+
+// Hover never changes the keyboard target, even when Alt is released during a peek.
+unsafe fn sw_hover(sw: HWND, card: Option<usize>) {
+    if SW_HOVER.replace(card) == card { return; }
+    KillTimer(sw, SW_PEEK_TIMER);
+    if let Some((host, id)) = SW_PEEK.take() {
+        windows_sys::Win32::Graphics::Dwm::DwmUnregisterThumbnail(id);
+        DestroyWindow(host);
+    }
+    if card.is_some() {
+        SetTimer(sw, SW_PEEK_TIMER, 300, None);
+    }
+    InvalidateRect(sw, null(), 0);
+}
+
+// Show a live copy behind the grid without raising or restoring the real window.
+unsafe fn sw_peek(sw: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    KillTimer(sw, SW_PEEK_TIMER);
+    let Some(k) = SW_HOVER.get() else { return };
+    let Some(w) = SW.with_borrow(|(v, _)| v.get(k).copied()) else { return };
+    let mut r: RECT = zeroed();
+    if IsIconic(w) != 0 || GetWindowRect(w, &mut r) == 0 { return; }
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    if width <= 0 || height <= 0 { return; }
+    let host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        wide("STATIC").as_ptr(), null(), WS_POPUP | WS_DISABLED, r.left, r.top, width, height,
+        null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    if host.is_null() { return; }
+    let mut id = 0;
+    if DwmRegisterThumbnail(host, w, &mut id) != 0 {
+        DestroyWindow(host);
+        return;
+    }
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
+        rcDestination: RECT { left: 0, top: 0, right: width, bottom: height },
+        fVisible: 1,
+        ..zeroed()
+    };
+    if DwmUpdateThumbnailProperties(id, &props) != 0 {
+        DwmUnregisterThumbnail(id);
+        DestroyWindow(host);
+        return;
+    }
+    SW_PEEK.set(Some((host, id)));
+    SetWindowPos(host, sw, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
 
 thread_local! {
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
@@ -1058,6 +1112,8 @@ unsafe fn clipped(c: &RECT) -> bool {
 
 unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
+    sw_hover(sw, None);
+    SW_PT.set(Some(cursor()));
     if IsWindowVisible(sw) == 0 {
         let mut v: Vec<HWND> = Vec::new();
         EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
@@ -1082,7 +1138,6 @@ unsafe fn alt_tab(back: bool) {
         }
         SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
         SW_MON.set(mon);
-        SW_PT.set(Some(cursor()));
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
         // pointer snaps back the moment it leaves the cards. Take the focus (as the system switcher does) so the game lets
         // the pointer go anywhere, and release the clip too in case it keeps it without the focus.
@@ -1125,11 +1180,14 @@ unsafe fn sw_layout(sw: HWND) {
 }
 
 /// Delete (or a click on ×) in the switcher: closes the selected window and takes it off the list.
-unsafe fn alt_close() {
+unsafe fn alt_close(clicked: Option<usize>) {
+    sw_hover(SWWND.get(), None);
     let w = SW.with_borrow_mut(|(v, i)| {
-        let w = v.get(*i).copied();
+        let k = clicked.unwrap_or(*i);
+        let w = v.get(k).copied();
         if w.is_some() {
-            v.remove(*i);
+            v.remove(k);
+            if k < *i { *i -= 1; }
             *i = (*i).min(v.len().saturating_sub(1));
         }
         w
@@ -1152,6 +1210,7 @@ unsafe fn alt_done(cancel: bool) {
     // go straight back to the program in front (a flag left set here would cost the user Enter everywhere).
     SWITCHING.store(false, Relaxed);
     SW_SHOWN.store(false, Relaxed);
+    sw_hover(SWWND.get(), None);
     ShowWindow(SWWND.get(), SW_HIDE);
     KillTimer(SWWND.get(), SW_CLIP_TIMER);
     SW_CARDS.with_borrow_mut(|(r, ids)| {
@@ -1185,27 +1244,30 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     let at = || SW_CARDS.with_borrow(|(r, _)| thumbs::card_at(r, x, y));
     match msg {
-        WM_PAINT => SW.with_borrow(|(v, sel)| SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel)))),
+        WM_PAINT => SW.with_borrow(|(v, sel)| SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel), SW_HOVER.get()))),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-        // the pointer picks a card, a click switches to it, a middle click or × closes it, the wheel steps through
+        // Only a left click commits the pointed-at card.
         WM_MOUSEMOVE => {
             if opt(Opt::NoAltHover) != 0 || SW_PT.get().is_some_and(|p| p == cursor()) {
                 return 0;
             }
             SW_PT.set(None);
-            if let Some(k) = at() {
-                if SW.with_borrow_mut(|(_, i)| std::mem::replace(i, k)) != k {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            let card = at();
+            if card.is_some() && SW_HOVER.get().is_none() {
+                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
             }
+            sw_hover(hwnd, card);
         }
+        WM_MOUSELEAVE => sw_hover(hwnd, None),
+        WM_TIMER if wp == SW_PEEK_TIMER => sw_peek(hwnd),
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let Some(k) = at() else { return 0 };
-            SW.with_borrow_mut(|(_, i)| *i = k);
             let c = SW_CARDS.with_borrow(|(r, _)| thumbs::close_rect(&r[k]));
             if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
-                alt_close();
+                alt_close(Some(k));
             } else {
+                SW.with_borrow_mut(|(_, i)| *i = k);
                 SWITCHING.store(false, Relaxed);
                 if GetAsyncKeyState(VK_MENU as i32) < 0 {
                     keys(&[0xE8]); // Alt is still down: its release must not open the menu bar of the app we switch to
@@ -1213,7 +1275,7 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 alt_done(false);
             }
         }
-        WM_MOUSEWHEEL => alt_tab((wp >> 16) as i16 > 0),
+        WM_MOUSEWHEEL => return 0,
         WM_TIMER if wp == SW_CLIP_TIMER => { ClipCursor(null()); }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -4817,7 +4879,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
         OPEN_TERMINAL => summon_terminal(),
-        ALT_UP if wp == 2 => alt_close(),
+        ALT_UP if wp == 2 => alt_close(None),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
             let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");

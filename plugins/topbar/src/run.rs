@@ -304,18 +304,9 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 // the switcher owns these keys while open (they must not reach the app behind it, #92)
                 if matches!(k.vkCode as u16, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_DELETE | VK_RETURN) {
-                    if down {
-                        match k.vkCode as u16 {
-                            VK_LEFT | VK_UP => { PostMessageW(bar, ALT_TAB, 1, 0); }
-                            VK_RIGHT | VK_DOWN => { PostMessageW(bar, ALT_TAB, 0, 0); }
-                            VK_DELETE => { PostMessageW(bar, ALT_UP, 2, 0); }
-                            _ => {
-                                // Enter: switch now; the Alt release afterwards must not open the menu bar
-                                SWITCHING.store(false, Relaxed);
-                                PostMessageW(bar, ALT_UP, 0, 0);
-                                keys(&[0xE8]);
-                            }
-                        }
+                    // Only Tab advances the selection; a left click can commit another card.
+                    if down && k.vkCode == VK_DELETE as u32 {
+                        PostMessageW(bar, ALT_UP, 2, 0);
                     }
                     return 1;
                 }
